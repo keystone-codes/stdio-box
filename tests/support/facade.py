@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from stdio_box.catalog import build_catalog
 from stdio_box.config import Config
 from stdio_box.http_app import UnavailableForwarder, build_app
-from stdio_box.identity import IdentityKeys
+from stdio_box.identity import JWKS_CACHE_SECONDS, IdentityKeys
 from stdio_box.provider import load_provider
 
 ECHO_DIR = Path(__file__).resolve().parents[1] / "data" / "packages" / "echo"
@@ -41,7 +41,7 @@ class StaticJWKClient(jwt.PyJWKClient):
     """Serves one JWKS and counts ``fetch_data`` calls. No network."""
 
     def __init__(self, jwks: dict[str, Any]) -> None:
-        super().__init__(TEST_JWKS_URL, cache_keys=True, lifespan=300, timeout=5)
+        super().__init__(TEST_JWKS_URL, cache_keys=False, lifespan=JWKS_CACHE_SECONDS, timeout=5)
         self._jwks = jwks
         self.fetches = 0
 

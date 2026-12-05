@@ -20,6 +20,7 @@ from tests.support.facade import (
 )
 
 from stdio_box.identity import (
+    JWKS_CACHE_SECONDS,
     CallRejected,
     IdentityKeys,
     ReplayCache,
@@ -263,6 +264,38 @@ async def test_jwks_fetched_once_for_many_calls() -> None:
             keys,
         )
     assert _fetches(keys) == 1
+
+
+async def test_same_kid_fetches_again_after_lifespan(monkeypatch: pytest.MonkeyPatch) -> None:
+    import jwt.api_jwk as api_jwk
+    import jwt.jwk_set_cache as jwk_set_cache
+
+    clock = {"now": 1_000_000.0}
+
+    def now() -> float:
+        return clock["now"]
+
+    monkeypatch.setattr(api_jwk.time, "monotonic", now)
+    monkeypatch.setattr(jwk_set_cache.time, "monotonic", now)
+    keys = test_identity_keys()
+    for jti in ("fresh", "cached"):
+        await verify_call(
+            _headers(make_token(tool="who", jti=jti)),
+            "who",
+            make_config(),
+            ReplayCache(),
+            keys,
+        )
+    assert _fetches(keys) == 1
+    clock["now"] += JWKS_CACHE_SECONDS + 1
+    await verify_call(
+        _headers(make_token(tool="who", jti="after-lifespan")),
+        "who",
+        make_config(),
+        ReplayCache(),
+        keys,
+    )
+    assert _fetches(keys) == 2
 
 
 async def test_jwks_unavailable(caplog: pytest.LogCaptureFixture) -> None:

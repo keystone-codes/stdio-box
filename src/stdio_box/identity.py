@@ -81,8 +81,10 @@ class IdentityKeys:
 
     def __init__(self, jwks_url: str, *, client: jwt.PyJWKClient | None = None) -> None:
         # ``client`` is only for tests: a subclass whose fetch_data stays off the network.
+        # cache_keys is a per-kid LRU with no expiry. Leave it off: lifespan on the
+        # JWKS set is the only bound, so a rotated key drops with the set.
         self._client = client or jwt.PyJWKClient(
-            jwks_url, cache_keys=True, lifespan=JWKS_CACHE_SECONDS, timeout=5
+            jwks_url, cache_keys=False, lifespan=JWKS_CACHE_SECONDS, timeout=5
         )
 
     async def key_for(self, token: str) -> jwt.PyJWK:
