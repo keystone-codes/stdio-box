@@ -7,16 +7,16 @@ import uuid
 from pathlib import Path
 from urllib import error, request
 
-import jwt
 import pytest
+from tests.support.facade import make_token
+from tests.support.jwks_container import box_identity_env, start_jwks_container
 
 pytestmark = pytest.mark.integration
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "stdio-box:dev"
-VOLUME = "stdio-box-notion-cache"
+VOLUME = "dev-sb-0-notion-cache"
 BEARER = "b" * 32
-SECRET = "s" * 32
 STORE_KEY = "k" * 32
 AUDIENCE = "notion"
 TOKEN_A = "ntn_integration_test_profile_a_01234567890123456789012"
@@ -27,11 +27,17 @@ READ_TOOL = "get_self"
 def test_two_profiles_and_cache_reuse() -> None:
     subprocess.run(["docker", "volume", "rm", "-f", VOLUME], check=False, capture_output=True)
     subprocess.run(["docker", "volume", "create", VOLUME], check=True, capture_output=True)
+    suffix = uuid.uuid4().hex[:8]
+    network = f"dev-sb-0-notion-{suffix}"
+    jwks_name = f"dev-sb-0-jwks-notion-{suffix}"
+    subprocess.run(["docker", "network", "create", network], check=True, capture_output=True)
     first = ""
     second = ""
+    stores: list[str] = []
     port = _free_port()
     try:
-        first = _start(port, fresh_cache=True)
+        start_jwks_container(name=jwks_name, network=network, image=IMAGE)
+        first = _start(port, network, stores, fresh_cache=True)
         _wait_healthy(first, port)
         _seed_profiles(first)
         _call_tool_retry(port, "a@example.test", READ_TOOL, jti_prefix="call-a")
@@ -47,7 +53,7 @@ def test_two_profiles_and_cache_reuse() -> None:
         _remove(first)
         first = ""
 
-        second = _start(port, fresh_cache=False)
+        second = _start(port, network, stores, fresh_cache=False)
         _wait_healthy(second, port, timeout=120)
         install = _install_from_logs(second)
         assert install.get("from_cache") is True
@@ -56,7 +62,11 @@ def test_two_profiles_and_cache_reuse() -> None:
             _remove(first)
         if second:
             _remove(second)
-        subprocess.run(["docker", "volume", "rm", "-f", VOLUME], check=False, capture_output=True)
+        subprocess.run(["docker", "rm", "-f", jwks_name], check=False, capture_output=True)
+        subprocess.run(["docker", "network", "rm", network], check=False, capture_output=True)
+        subprocess.run(
+            ["docker", "volume", "rm", "-f", VOLUME, *stores], check=False, capture_output=True
+        )
 
 
 def _env(port: int, *, store_volume: str) -> list[str]:
@@ -73,8 +83,7 @@ def _env(port: int, *, store_volume: str) -> list[str]:
         "BOX_COMMAND=npx -y @notionhq/notion-mcp-server@2.6.0",
         "-e",
         f"BOX_BEARER_TOKEN={BEARER}",
-        "-e",
-        f"BOX_IDENTITY_SECRET={SECRET}",
+        *box_identity_env(),
         "-e",
         f"BOX_IDENTITY_AUDIENCE={AUDIENCE}",
         "-e",
@@ -84,13 +93,14 @@ def _env(port: int, *, store_volume: str) -> list[str]:
     ]
 
 
-def _start(port: int, *, fresh_cache: bool) -> str:
-    name = f"stdio-box-notion-{uuid.uuid4().hex[:8]}"
-    store = f"stdio-box-notion-store-{uuid.uuid4().hex[:8]}"
+def _start(port: int, network: str, stores: list[str], *, fresh_cache: bool) -> str:
+    name = f"dev-sb-0-notion-{uuid.uuid4().hex[:8]}"
+    store = f"dev-sb-0-notion-store-{uuid.uuid4().hex[:8]}"
     subprocess.run(["docker", "volume", "create", store], check=True, capture_output=True)
+    stores.append(store)
     env = _env(port, store_volume=store)
     result = subprocess.run(
-        ["docker", "run", "-d", "--name", name, *env, IMAGE],
+        ["docker", "run", "-d", "--name", name, "--network", network, *env, IMAGE],
         check=False,
         capture_output=True,
         text=True,
@@ -191,7 +201,7 @@ def _call_tool_retry(port: int, sub: str, tool: str, *, jti_prefix: str) -> dict
 
 
 def _call_tool(port: int, sub: str, tool: str, *, jti: str) -> dict:
-    identity = _identity_token(sub=sub, tool=tool, jti=jti)
+    identity = make_token(tool=tool, sub=sub, audience=AUDIENCE, jti=jti)
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -216,33 +226,6 @@ def _call_tool(port: int, sub: str, tool: str, *, jti: str) -> dict:
         payload = json.loads(resp.read().decode())
     result = payload["result"]
     return result
-
-
-def _identity_token(*, sub: str, tool: str, jti: str) -> str:
-    now = int(time.time())
-    claims = {
-        "iss": "http://localhost:8080",
-        "aud": AUDIENCE,
-        "sub": sub,
-        "sub_type": "human",
-        "email": sub,
-        "roles": ["member"],
-        "rbac": "enforce",
-        "auth_method": "google",
-        "interactive": True,
-        "task_id": "t_notion",
-        "mcp_method": "tools/call",
-        "mcp_target": tool,
-        "iat": now,
-        "exp": now + 300,
-        "jti": jti,
-    }
-    return jwt.encode(
-        claims,
-        SECRET,
-        algorithm="HS256",
-        headers={"typ": "keystone-identity+jwt"},
-    )
 
 
 def _exec(

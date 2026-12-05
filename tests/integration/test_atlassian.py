@@ -17,7 +17,8 @@ import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
-from tests.support.facade import TEST_BEARER, TEST_SECRET, TEST_STORE_KEY, make_token
+from tests.support.facade import TEST_BEARER, TEST_STORE_KEY, make_token
+from tests.support.jwks_container import box_identity_env, start_jwks_container
 
 pytestmark = pytest.mark.integration
 
@@ -32,14 +33,16 @@ AUDIENCE = "atlassian"
 
 async def test_profiles_keep_accounts_apart() -> None:
     suffix = uuid.uuid4().hex[:8]
-    network = f"atlassian-e2e-{suffix}"
-    mock_name = f"atlassian-mock-{suffix}"
-    box_name = f"atlassian-box-{suffix}"
-    store = f"atlassian-store-{suffix}"
-    cache = f"atlassian-cache-{suffix}"
+    network = f"dev-sb-0-atlassian-{suffix}"
+    mock_name = f"dev-sb-0-atlassian-mock-{suffix}"
+    box_name = f"dev-sb-0-atlassian-box-{suffix}"
+    jwks_name = f"dev-sb-0-jwks-{suffix}"
+    store = f"dev-sb-0-atlassian-store-{suffix}"
+    cache = f"dev-sb-0-atlassian-cache-{suffix}"
     subprocess.run(["docker", "network", "create", network], check=True, capture_output=True)
     try:
         _start_mock(mock_name, network)
+        start_jwks_container(name=jwks_name, network=network, image=IMAGE)
         _start_box(box_name, network, store, cache)
         port = _wait_ready(box_name)
         base = f"http://127.0.0.1:{port}"
@@ -148,7 +151,7 @@ async def test_profiles_keep_accounts_apart() -> None:
         assert _atlassian_processes(box_name) == before
     finally:
         subprocess.run(
-            ["docker", "rm", "-f", box_name, mock_name],
+            ["docker", "rm", "-f", box_name, mock_name, jwks_name],
             check=False,
             capture_output=True,
         )
@@ -189,8 +192,7 @@ def _start_box(name: str, network: str, store: str, cache: str) -> None:
     env = [
         "-e",
         f"BOX_BEARER_TOKEN={TEST_BEARER}",
-        "-e",
-        f"BOX_IDENTITY_SECRET={TEST_SECRET}",
+        *box_identity_env(),
         "-e",
         f"BOX_IDENTITY_AUDIENCE={AUDIENCE}",
         "-e",

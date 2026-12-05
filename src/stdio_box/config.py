@@ -1,6 +1,6 @@
 """Process environment for one box.
 
-HTTP settings (bearer, identity, store key) stay required for ``stdio-box serve``.
+HTTP settings (bearer, identity keys, store key) stay required for ``stdio-box serve``.
 Install settings are loaded separately: ``snapshot-tools`` and ``stdio-box install``
 do not need the door's secrets. ``BOX_COMMAND`` may be empty for those commands;
 ``launch`` requires it unless the debug child override is set.
@@ -43,8 +43,9 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class Config:
     bearer_token: str
-    identity_secret: str
     identity_audience: str
+    identity_jwks_url: str
+    identity_issuer: str
     public_base_url: str
     store_key: str
     provider: str
@@ -124,9 +125,17 @@ def _parse(environ: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     if not _secret_ok(bearer):
         errors.append("BOX_BEARER_TOKEN")
 
-    identity_secret = environ.get("BOX_IDENTITY_SECRET", "")
-    if not _secret_ok(identity_secret):
-        errors.append("BOX_IDENTITY_SECRET")
+    jwks_url = _identity_http_url(environ.get("BOX_IDENTITY_JWKS_URL", ""))
+    if jwks_url is None:
+        errors.append("BOX_IDENTITY_JWKS_URL")
+        jwks_url = ""
+
+    issuer = _identity_http_url(environ.get("BOX_IDENTITY_ISSUER", ""))
+    if issuer is None:
+        errors.append("BOX_IDENTITY_ISSUER")
+        issuer = ""
+    else:
+        issuer = issuer.rstrip("/")
 
     audience = environ.get("BOX_IDENTITY_AUDIENCE", "").strip()
     if not audience:
@@ -181,8 +190,9 @@ def _parse(environ: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     return (
         Config(
             bearer_token=bearer,
-            identity_secret=identity_secret,
             identity_audience=audience,
+            identity_jwks_url=jwks_url,
+            identity_issuer=issuer,
             public_base_url=public_base_url,
             store_key=store_key,
             provider=provider,
@@ -216,6 +226,17 @@ def read_spawner_settings(environ: Mapping[str, str]) -> tuple[bool, str | None]
 
 def _secret_ok(value: str) -> bool:
     return len(value.encode("utf-8")) >= _MIN_SECRET_BYTES
+
+
+def _identity_http_url(raw: str) -> str | None:
+    """An ``http`` or ``https`` URL with a host and no whitespace, or ``None``."""
+    text = raw.strip()
+    if not text or any(char.isspace() for char in text):
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return text
 
 
 def _https_base(value: str) -> bool:

@@ -1,0 +1,13 @@
+{
+  "keys": [
+    {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "s-CJRit0S90QUZ0BfpyNJhnoeaFJvdDcPVp7FezIXB4",
+      "y": "4M58C23rMHye2CrjhpkSJQMwX32ZRQblWBiRu1MFU4I",
+      "kid": "-qn2Lrjkz9irbI5rft_XNCtt_5gGTKtzmhEGzVokNWA",
+      "alg": "ES256",
+      "use": "sig"
+    }
+  ]
+}

@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 
 from stdio_box.cli import main
-from stdio_box.config import load_config
+from stdio_box.config import Config, load_config
 
 _REQUIRED = (
     "BOX_BEARER_TOKEN",
-    "BOX_IDENTITY_SECRET",
+    "BOX_IDENTITY_JWKS_URL",
+    "BOX_IDENTITY_ISSUER",
     "BOX_IDENTITY_AUDIENCE",
     "BOX_PUBLIC_BASE_URL",
     "BOX_STORE_KEY",
@@ -28,7 +29,10 @@ def _touch(directory: Path) -> None:
 def _environ(directory: Path, **overrides: str) -> dict[str, str]:
     values = {
         "BOX_BEARER_TOKEN": "b" * 32,
-        "BOX_IDENTITY_SECRET": "s" * 32,
+        "BOX_IDENTITY_JWKS_URL": (
+            "http://keystone-mcp:8080/.well-known/keystone-identity-jwks.json"
+        ),
+        "BOX_IDENTITY_ISSUER": "http://localhost:8080",
         "BOX_IDENTITY_AUDIENCE": "echo",
         "BOX_PUBLIC_BASE_URL": "https://echo.example",
         "BOX_STORE_KEY": "k" * 32,
@@ -146,6 +150,29 @@ def test_missing_provider_directory(tmp_path: Path, capsys: pytest.CaptureFixtur
         load_config(environ)
     assert exc.value.code == 2
     assert "config error: BOX_PROVIDER_DIR is required" in capsys.readouterr().err
+
+
+def test_jwks_url_must_be_http_or_https(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _touch(tmp_path)
+    for bad in ("ftp://keys.example/jwks.json", "keystone-mcp:8080", ""):
+        with pytest.raises(SystemExit) as exc:
+            load_config(_environ(tmp_path, BOX_IDENTITY_JWKS_URL=bad))
+        assert exc.value.code == 2
+        assert "config error: BOX_IDENTITY_JWKS_URL is required" in capsys.readouterr().err
+
+
+def test_issuer_stored_without_trailing_slash(tmp_path: Path) -> None:
+    _touch(tmp_path)
+    config = load_config(_environ(tmp_path, BOX_IDENTITY_ISSUER="http://localhost:8080/"))
+    assert config.identity_issuer == "http://localhost:8080"
+
+
+def test_identity_secret_is_not_read(tmp_path: Path) -> None:
+    _touch(tmp_path)
+    plain = load_config(_environ(tmp_path))
+    with_secret = load_config(_environ(tmp_path, BOX_IDENTITY_SECRET="s" * 48))
+    assert plain == with_secret
+    assert "identity_secret" not in Config.__dataclass_fields__
 
 
 def test_serve_exits_on_config_error(

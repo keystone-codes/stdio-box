@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.0] - Unreleased
+
+### Changed (breaking)
+
+- `X-Keystone-Identity` is verified only as ES256 against Keystone-MCP's JWKS. `BOX_IDENTITY_SECRET` is removed. New settings: `BOX_IDENTITY_JWKS_URL` and `BOX_IDENTITY_ISSUER`. The gateway registry entry for this box uses `auth.identity_alg: ES256`.
+
 ## [0.3.3] - 2026-11-11
 
 Packages atlassian and yandex-wiki 1.1.4, notion, tavily and yandex-tracker 1.1.3 run on image 0.3.3. Image only; no dependency changes in packages.

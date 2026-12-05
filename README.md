@@ -13,7 +13,8 @@ Only the door calls the box. A person reaches it through an agent signed in at t
 | Variable | Default | Accepted value |
 |---|---|---|
 | `BOX_BEARER_TOKEN` | | at least 32 bytes |
-| `BOX_IDENTITY_SECRET` | | at least 32 bytes |
+| `BOX_IDENTITY_JWKS_URL` | | `http(s)` URL of Keystone-MCP's `/.well-known/keystone-identity-jwks.json`, reached by an internal address |
+| `BOX_IDENTITY_ISSUER` | | Keystone-MCP's `KEYSTONE_MCP_BASE_URL`; a trailing `/` is ignored |
 | `BOX_IDENTITY_AUDIENCE` | | non-empty; the registry entry name |
 | `BOX_PUBLIC_BASE_URL` | | an `https://` URL, including `https://public-domain-pending.invalid` |
 | `BOX_STORE_KEY` | | at least 32 bytes |
@@ -43,7 +44,9 @@ Checks on `/mcp`, in order:
 1. `Host`, with or without a port, must be `BOX_IDENTITY_AUDIENCE`, that name plus `-mcp`, `localhost`, `127.0.0.1`, or a name from `BOX_ALLOWED_HOSTS`. Otherwise HTTP 421 and `{"error":"misdirected_request"}`.
 2. `Authorization: Bearer` must match `BOX_BEARER_TOKEN`. The comparison does not stop early on length. Otherwise HTTP 401 and `WWW-Authenticate: Bearer`. The MCP parser does not run.
 3. `tools/list` carries no identity. The box returns the published tools from `tools.snapshot.json`, then the fourteen `creds_*` tools. It does not start the provider server. Only `creds_snapshot_tools` asks the server for a fresh list, and it does that under the caller's own profile.
-4. `tools/call` requires `X-Keystone-Identity`: HS256, header `typ` of `keystone-identity+jwt`, audience `BOX_IDENTITY_AUDIENCE`. `mcp_target` must be the tool name on this call. Each `jti` is accepted once, and remembered until its `exp` plus 30 seconds. The memory holds at most 100000 entries; when it is full the call is rejected and nothing already stored is dropped.
+4. `tools/call` requires `X-Keystone-Identity`: ES256 only, verified with Keystone-MCP's JWKS; header `typ` of `keystone-identity+jwt`, `iss` `BOX_IDENTITY_ISSUER`, audience `BOX_IDENTITY_AUDIENCE`. Keys are cached for 5 minutes; an HS256 assertion is refused. `mcp_target` must be the tool name on this call. Each `jti` is accepted once, and remembered until its `exp` plus 30 seconds. The memory holds at most 100000 entries; when it is full the call is rejected and nothing already stored is dropped.
+
+The JWKS URL has to be that gateway. The request's `Host` must be `KEYSTONE_MCP_BASE_URL` or a name in `KEYSTONE_MCP_ALLOWED_HOSTS`, or the gateway answers `421` and no call succeeds. The gateway needs `KEYSTONE_MCP_IDENTITY_SIGNING_KEY`, and this box's registry entry needs `auth.identity_alg: ES256` instead of `auth.identity_secret_env` (`keystone-mcp` `docs/connecting-services.md`, section ES256).
 
 A failed tool call is `isError: true` with one text block of JSON: `code`, `message`, and `hint`. `code` is one of `identity_rejected`, `no_credentials_profile`, `tool_not_in_profile`, `profile_needs_reentry`, `instance_unavailable`, `instance_failed`, `instances_exhausted`, `instance_busy`, `upstream_timeout`, `not_available`, `invalid_argument`, `unknown_provider`, `profile_exists`, `profile_not_found`, `profile_in_use`, `binding_exists`, `binding_not_found`, `secret_field_in_chat`, `secret_reentry_required`, `missing_fields`, `form_unavailable`, `check_failed`, `snapshot_invalid`. There is no `credentials_ambiguous` code: when several bindings match, the first in order is the one that applies.
 

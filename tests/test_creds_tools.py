@@ -16,7 +16,7 @@ import respx
 import yaml
 from jsonschema import Draft202012Validator
 from starlette.testclient import TestClient
-from tests.support.facade import TEST_STORE_KEY, make_config, make_token
+from tests.support.facade import TEST_STORE_KEY, make_config, make_token, test_identity_keys
 from tests.support.routing import ECHO_DIR, ECHO_SERVER, load_echo
 
 from stdio_box.catalog import build_catalog
@@ -547,6 +547,7 @@ def _open_client(tmp_path: Path, provider, catalog, names, **overrides):
         background=manager.run,
         form_stats=manager,
         creds=CredsDeps(config, store, manager, catalog),
+        identity_keys=test_identity_keys(),
     )
     try:
         with TestClient(app, base_url="http://echo.example") as client:

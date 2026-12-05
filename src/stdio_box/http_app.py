@@ -21,7 +21,7 @@ from stdio_box.catalog import Catalog
 from stdio_box.config import Config
 from stdio_box.creds_tools import TOOLS, handler_for
 from stdio_box.forms import creds_route
-from stdio_box.identity import CallRejected, ReplayCache, verify_call
+from stdio_box.identity import CallRejected, IdentityKeys, ReplayCache, verify_call
 from stdio_box.logs import RequestLogMiddleware
 from stdio_box.provider import Provider
 from stdio_box.refusals import INVALID_ARGUMENT, NOT_AVAILABLE, Refusal
@@ -94,6 +94,7 @@ def build_app(
     background: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     form_stats: object | None = None,
     creds: object | None = None,
+    identity_keys: IdentityKeys | None = None,
 ) -> Starlette:
     """Starlette app for ``/mcp``, ``/healthz``, and ``/creds/{token}`` without a bearer.
 
@@ -105,7 +106,12 @@ def build_app(
     store and instance manager used by the ``creds_*`` handlers.
     """
     replay_cache = ReplayCache()
-    server = _build_server(config, provider, catalog, forwarder, replay_cache, whoami, creds)
+    # Keys are not fetched here: the gateway may start after this process.
+    if identity_keys is None:
+        identity_keys = IdentityKeys(config.identity_jwks_url)
+    server = _build_server(
+        config, provider, catalog, forwarder, replay_cache, identity_keys, whoami, creds
+    )
     sessions = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
 
     class _McpEndpoint:
@@ -146,6 +152,7 @@ def _build_server(
     catalog: Catalog,
     forwarder: Forwarder,
     replay_cache: ReplayCache,
+    identity_keys: IdentityKeys,
     whoami: Callable[[KeystoneIdentity], Awaitable[types.CallToolResult]] | None,
     creds: object | None,
 ) -> Server:
@@ -167,7 +174,7 @@ def _build_server(
             request = None
         headers = _headers_from_request(request)
         try:
-            identity = verify_call(headers, name, config, replay_cache)
+            identity = await verify_call(headers, name, config, replay_cache, identity_keys)
         except CallRejected as exc:
             return exc.refusal.as_result()
         if name == "creds_whoami" and whoami is not None:
