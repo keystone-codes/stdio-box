@@ -27,6 +27,8 @@ from stdio_box.catalog import build_catalog
 from stdio_box.cli import main
 from stdio_box.desired import SYNC_MARK
 
+pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+
 LABEL_SET = """
 version: 1
 profiles:

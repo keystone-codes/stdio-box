@@ -7,6 +7,7 @@ from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontext
 from typing import Any, Protocol
 
 import mcp.types as types
+from keystone_secrets.backends.local_sqlite import SchemaNewer
 from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.applications import Starlette
@@ -20,12 +21,12 @@ from stdio_box._vendor.keystone_identity import KeystoneIdentity
 from stdio_box.catalog import Catalog
 from stdio_box.config import Config
 from stdio_box.creds_tools import TOOLS, handler_for
-from stdio_box.forms import creds_route
 from stdio_box.identity import CallRejected, IdentityKeys, ReplayCache, verify_call
 from stdio_box.logs import RequestLogMiddleware
 from stdio_box.provider import Provider
 from stdio_box.refusals import INVALID_ARGUMENT, NOT_AVAILABLE, Refusal
 from stdio_box.runtime import get_install, get_isolation
+from stdio_box.store.errors import StoreSchemaNewer
 from stdio_box.store.health import healthz_body
 
 _PORT = re.compile(r":\d+\Z")
@@ -82,6 +83,24 @@ def health_details() -> dict[str, object]:
     }
 
 
+class _Runtime:
+    """Mutable process state filled in before requests, or during lifespan."""
+
+    def __init__(
+        self,
+        forwarder: Forwarder,
+        store: object | None,
+        schema_newer: bool,
+        whoami: Callable[[KeystoneIdentity], Awaitable[types.CallToolResult]] | None,
+        background: Callable[[], AbstractAsyncContextManager[None]] | None,
+    ) -> None:
+        self.forwarder = forwarder
+        self.store = store
+        self.schema_newer = schema_newer
+        self.whoami = whoami
+        self.background = background
+
+
 def build_app(
     config: Config,
     provider: Provider,
@@ -95,23 +114,22 @@ def build_app(
     form_stats: object | None = None,
     creds: object | None = None,
     identity_keys: IdentityKeys | None = None,
+    open_secrets: Callable[[], Awaitable[object]] | None = None,
+    wire: Callable[[object], tuple] | None = None,
 ) -> Starlette:
-    """Starlette app for ``/mcp``, ``/healthz``, and ``/creds/{token}`` without a bearer.
+    """Starlette app for ``/mcp`` and ``/healthz``.
 
-    ``whoami`` replaces the placeholder ``creds_whoami`` handler when the store
-    is open. ``background`` is an async context manager factory (the instance
-    manager) started for the life of the process. ``form_stats``, when that
-    manager is running, receives form issue and submit counts for its status
-    snapshot and ``reset_failed`` after a saved rotation. ``creds`` is the
-    store and instance manager used by the ``creds_*`` handlers.
+    ``open_secrets`` runs inside the request loop, before the instance manager.
+    ``wire`` turns the opened store into the forwarder, ``creds_whoami``, and
+    the background task. ``creds`` stays ``None`` until account tools move.
+    ``form_stats`` is accepted so existing callers keep the same signature.
     """
+    runtime = _Runtime(forwarder, store, schema_newer, whoami, background)
     replay_cache = ReplayCache()
     # Keys are not fetched here: the gateway may start after this process.
     if identity_keys is None:
         identity_keys = IdentityKeys(config.identity_jwks_url)
-    server = _build_server(
-        config, provider, catalog, forwarder, replay_cache, identity_keys, whoami, creds
-    )
+    server = _build_server(config, provider, catalog, runtime, replay_cache, identity_keys, creds)
     sessions = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
 
     class _McpEndpoint:
@@ -121,8 +139,25 @@ def build_app(
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
-            if background is not None:
-                await stack.enter_async_context(background())
+            opened: object | None = None
+            if open_secrets is not None:
+                try:
+                    opened = await open_secrets()
+                except (StoreSchemaNewer, SchemaNewer):
+                    runtime.schema_newer = True
+                    runtime.store = None
+                else:
+                    runtime.store = opened
+                    runtime.schema_newer = bool(getattr(opened, "schema_newer", False))
+                    if wire is not None and not runtime.schema_newer:
+                        wired_forwarder, wired_whoami, wired_background = wire(opened)
+                        runtime.forwarder = wired_forwarder
+                        runtime.whoami = wired_whoami
+                        runtime.background = wired_background
+                if opened is not None:
+                    stack.push_async_callback(opened.close)
+            if runtime.background is not None and not runtime.schema_newer:
+                await stack.enter_async_context(runtime.background())
             await stack.enter_async_context(sessions.run())
             yield
 
@@ -133,12 +168,7 @@ def build_app(
                 endpoint=_McpGate(_McpEndpoint(), config),
                 methods=["GET", "POST", "DELETE"],
             ),
-            Route(
-                "/healthz",
-                endpoint=_healthz_route(store, schema_newer=schema_newer),
-                methods=["GET"],
-            ),
-            creds_route(config, provider, store, form_stats),
+            Route("/healthz", endpoint=_healthz_route(runtime), methods=["GET"]),
         ],
         lifespan=lifespan,
     )
@@ -150,10 +180,9 @@ def _build_server(
     config: Config,
     provider: Provider,
     catalog: Catalog,
-    forwarder: Forwarder,
+    runtime: _Runtime,
     replay_cache: ReplayCache,
     identity_keys: IdentityKeys,
-    whoami: Callable[[KeystoneIdentity], Awaitable[types.CallToolResult]] | None,
     creds: object | None,
 ) -> Server:
     server: Server = Server("stdio-box", version=__version__)
@@ -177,15 +206,23 @@ def _build_server(
             identity = await verify_call(headers, name, config, replay_cache, identity_keys)
         except CallRejected as exc:
             return exc.refusal.as_result()
-        if name == "creds_whoami" and whoami is not None:
-            return await whoami(identity)
+        if name == "creds_whoami" and runtime.whoami is not None:
+            return await runtime.whoami(identity)
         handler = handler_for(name)
         if handler is not None:
-            return await handler(provider, identity, arguments, creds)
+            return await handler(
+                provider,
+                identity,
+                arguments,
+                creds,
+                assertion=headers.get("x-keystone-identity"),
+            )
         child = catalog.child_name(name)
         if child is not None:
             token = headers.get("x-keystone-identity")
-            return await forwarder.call(identity, name, child, arguments, identity_token=token)
+            return await runtime.forwarder.call(
+                identity, name, child, arguments, identity_token=token
+            )
         return Refusal(
             INVALID_ARGUMENT,
             "unknown tool",
@@ -288,9 +325,9 @@ def _header(scope: Scope, name: bytes) -> str | None:
     return None
 
 
-def _healthz_route(store: object | None, *, schema_newer: bool):
+def _healthz_route(runtime: _Runtime):
     async def healthz(request: Request) -> JSONResponse:
-        return _healthz(request, store, schema_newer=schema_newer)
+        return _healthz(request, runtime.store, schema_newer=runtime.schema_newer)
 
     return healthz
 

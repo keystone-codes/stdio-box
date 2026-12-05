@@ -14,7 +14,7 @@ from stdio_box.instances import InstanceError, InstanceManager
 from stdio_box.provider import Provider, Variant
 from stdio_box.refusals import TOOL_NOT_IN_PROFILE, Refusal
 from stdio_box.resolver import Resolution, resolve
-from stdio_box.store.repo import Store
+from stdio_box.secrets import BoxSecrets
 
 _LOG = logging.getLogger("stdio_box.forward")
 
@@ -24,14 +24,14 @@ class StoreForwarder:
 
     def __init__(
         self,
-        store: Store,
+        secrets: BoxSecrets,
         provider: Provider,
         catalog: Catalog,
         manager: InstanceManager,
         *,
         call_timeout_seconds: float,
     ) -> None:
-        self._store = store
+        self._secrets = secrets
         self._provider = provider
         self._catalog = catalog
         self._manager = manager
@@ -47,9 +47,7 @@ class StoreForwarder:
         identity_token: str | None = None,
     ) -> types.CallToolResult:
         started = time.monotonic()
-        resolution = await anyio.to_thread.run_sync(
-            lambda: resolve(self._store, self._provider, identity)
-        )
+        resolution = await resolve(self._secrets, self._provider, identity)
         if resolution.refusal is not None or resolution.profile is None:
             refusal = resolution.refusal
             if refusal is None:
@@ -87,7 +85,9 @@ class StoreForwarder:
             )
             return refusal.as_result()
         try:
-            instance = await self._manager.ensure_running(resolution.profile)
+            instance = await self._manager.ensure_running(
+                resolution.profile, identity=identity, assertion=identity_token
+            )
         except InstanceError as exc:
             await self._audit(
                 identity,
@@ -182,7 +182,7 @@ class StoreForwarder:
         detail = {"binding": binding, "slot": slot, "generation": generation}
 
         def _write() -> None:
-            self._store.record(
+            self._secrets.db.record(
                 event,
                 sub=identity.sub,
                 jti=identity.jti,

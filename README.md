@@ -432,31 +432,34 @@ Children share the container network. Third-party code can open connections to o
 
 ## Storage
 
-Profiles and bindings live in `<BOX_DATA_DIR>/box.sqlite3` (in the image, `/data/box.sqlite3`). The file is created mode `0600`. The database uses WAL. Tables:
+The data directory holds two SQLite files, both mode `0600`, both using WAL.
+
+`box.sqlite3` is this process's own database. It holds the call audit, tool snapshots, the status row, credential-check results, and desired-set versions. The `sub` column of the call audit is stored as text. A random `local_key` in `meta` is the HMAC key for `sub_hash` in the log line and for `sync_code`. That key is not derived from `BOX_STORE_KEY`.
 
 | Table | What it holds |
 |---|---|
-| `meta` | schema version, salt, key check, revision |
-| `profiles` | id, variant, non-secret fields, state, check result, `managed_by` (`credsctl sync` once that command has written the profile) |
-| `profile_secrets` | secret fields, AES-256-GCM, one row per version |
-| `bindings` | who receives which profile, and the role order |
-| `form_links` | SHA-256 of a form token, never the token |
-| `audit` | calls and admin actions, kept for `BOX_AUDIT_RETENTION_DAYS` (30) |
-| `tool_snapshots` | the newest five `tools/list` snapshots taken by `creds_snapshot_tools`: id, `sha256`, `taken_at`, profile, variant, the binding subject, and the JSON |
-| `desired_sets` | every version of the profile set stored by `creds_desired_set`: version, text, `sha256`, who wrote it and when, and the version it was restored from. The text holds no secrets. |
+| `meta` | schema version, revision, `local_key`, `created_at` |
+| `audit` | calls and admin actions, kept for `BOX_AUDIT_RETENTION_DAYS` (30). `sub` is plaintext |
+| `tool_snapshots` | the newest five `tools/list` snapshots: id, `sha256`, `taken_at`, profile, variant, the binding subject, and the JSON |
+| `desired_sets` | every version of the profile set: version, text, `sha256`, who wrote it and when, and the version it was restored from. The text holds no secrets |
 | `status` | one JSON snapshot written by the running wrapper |
+| `profile_checks` | the latest check result for a profile, including the secret version it belongs to |
 
-`BOX_STORE_KEY` is the key generated for the package (`secrets.token_urlsafe(32)`). The store derives separate 32-byte keys with HKDF-SHA256 for secrets, the key check, form CSRF, audit subject hashes, and `creds_sync` confirm codes. Secret fields of one profile are a single JSON object sealed with AES-256-GCM. The nonce is random. The additional data is the profile id and the secret version, so a row cannot be moved under another profile or version.
+`secrets.sqlite3` is a `keystone-secrets` store with backend `local-sqlite`. Profile secret values are encrypted with `BOX_STORE_KEY`. Bindings and the secret-read audit live there too. The read audit stores a hash of the person, not the person in the clear.
 
-What this protects: a copy of the data volume without `BOX_STORE_KEY`. The secret fields cannot be opened.
+`BOX_STORE_KEY` is the master key of that library store (`secrets.token_urlsafe(32)` or another value of at least 32 bytes). Encryption, the key check, and sealing are done by `keystone-secrets`. A copy of the volume without this key does not open the secret values.
 
 What this does not protect:
 
-- Non-secret fields (the address, the account name) are stored in the clear, as are profile ids, bindings, and audit rows.
+- Non-secret fields (the address, the account name) are stored in the library's public metadata, as are profile ids and bindings.
 - The key is in the container environment. `docker inspect` shows it. Anyone who can read the running container can read the store.
 - Encryption does not hide which profile was used, only the secret values.
 
 A database written by a newer build is not opened and is not modified. An internal `/healthz` then answers 503. A request that arrived through the public domain (`X-Forwarded-Host`) gets the same status code and an empty body.
+
+### Upgrading from 0.3.x
+
+On the first open, a `box.sqlite3` that still has a `profile_secrets` table is renamed to `box.sqlite3.old-<YYYYMMDDTHHMMSSZ>` (and its `-wal` / `-shm` sidecars the same way). Profiles are not copied. Enter the accounts again. The operator deletes old files in `backup/` and any `box.sqlite3.old-*` file; the process does not.
 
 ## Box tools
 
@@ -606,13 +609,19 @@ Copy the store volume and use the same `BOX_STORE_KEY`. The process still starts
 
 ## Backups and the key
 
-Before a schema migration the store copies the database to `<BOX_DATA_DIR>/backup/` and keeps the three newest copies. Keep a backup of the volume **separate** from `BOX_STORE_KEY`. The ciphertext is only a secret from someone who does not have the key. The key is also visible in the container environment, so a backup that includes both the volume and the key (or `docker inspect` output) is not protected.
+Before a schema migration each database copies itself to `<BOX_DATA_DIR>/backup/` and keeps the three newest copies. A backup of the volume has to include both `box.sqlite3` and `secrets.sqlite3`. Keep that copy **separate** from `BOX_STORE_KEY`. The ciphertext is only a secret from someone who does not have the key. The key is also visible in the container environment, so a backup that includes both the volume and the key (or `docker inspect` output) is not protected.
 
 The cache volume does not hold profiles. It does not need the same treatment.
 
 ## Changing the key
 
-`credsctl store rekey --old-key-file <path>` (or `-` for stdin) opens every secret row with the old key and seals it with the current `BOX_STORE_KEY`. Rows already sealed with the current key are left as they are. If you no longer have the old key, enter the secrets again; the first successful write adopts the new key, and profiles you have not rewritten stay `needs_reentry`.
+`credsctl store rekey` is gone. Change the key with the library CLI, which is on `PATH` in the image. The old key is read from stdin:
+
+```sh
+docker exec -u 10001 -i <box> sh -c 'KEYSTONE_SECRETS_KEY="$BOX_STORE_KEY" keystone-secrets --backend local-sqlite --db /data/secrets.sqlite3 rekey --old-key-file -' < old.key
+```
+
+Rows already sealed with the current key are left as they are. If you no longer have the old key, enter the secrets again; profiles you have not rewritten stay `needs_reentry`.
 
 ## Entering secrets
 
@@ -679,8 +688,7 @@ credsctl unbind <subject>
 credsctl bindings
 credsctl sync --file <path|-> [--dry-run] [--prune] [--no-check]
 credsctl store status
-credsctl store rekey --old-key-file <path|->
-credsctl audit [--since 24h] [--profile <id>] [--event <name>]
+credsctl audit [--since 24h] [--profile <id>] [--event <name>] [--secrets]
 credsctl snapshot list
 credsctl snapshot export <id>
 credsctl status
@@ -771,7 +779,9 @@ docker compose exec -T <service> credsctl --json sync --file - --prune < profile
 
 `snapshot list` prints the stored tool snapshots, newest first: `id`, `sha256`, `taken_at`, and `profile`, without the JSON. `snapshot export <id>` prints that snapshot's JSON on stdout byte for byte as stored. With `--json`, `result` is `{"id", "sha256", "snapshot"}` and `snapshot` is that same text as a string. An id that is not stored exits 3 with `snapshot_not_found`.
 
-`store status` reports `key_state`, `schema_version`, how many profiles there are, and how many are `needs_reentry`. `status` prints the wrapper's status row. Until the wrapper is running it is `{"status": "not running"}`.
+`audit` reads this box's call journal. `audit --secrets` reads the secret-store journal for this provider: `at`, `event`, `ref`, `service`, `person_hash`, `person_verified`, `purpose`, `outcome`, `code`. The person is only the hash.
+
+`store status` reports `key_state`, `schema_version` (this box's database), `secrets_schema_version` (the library), `backend` (`local-sqlite`), how many profiles there are, and how many are `needs_reentry`. `status` prints the wrapper's status row. Until the wrapper is running it is `{"status": "not running"}`.
 
 Exit codes:
 

@@ -7,7 +7,14 @@ import subprocess
 
 import pytest
 from starlette.testclient import TestClient
-from tests.support.facade import ECHO_DIR, TEST_BEARER, build_echo_app, make_token
+from tests.support.facade import (
+    ECHO_DIR,
+    TEST_BEARER,
+    build_echo_app,
+    make_config,
+    make_token,
+    test_identity_keys,
+)
 
 from stdio_box.creds_tools import TOOLS
 from stdio_box.runtime import get_install, get_isolation
@@ -77,12 +84,59 @@ def test_call_routes_creds_and_snapshot_tools() -> None:
             "creds tools arrive in a later build"
         )
 
+        created = _call(client, "creds_profile_create", make_token(tool="creds_profile_create"))
+        assert created["isError"] is True
+        assert json.loads(created["content"][0]["text"])["code"] == "not_available"
+        assert client.get("/creds/not-a-token").status_code == 404
+
         who = _call(client, "who", make_token(tool="who"))
         assert who["isError"] is True
         assert json.loads(who["content"][0]["text"])["code"] == "not_available"
 
         unknown = _call(client, "missing_tool", make_token(tool="missing_tool"))
         assert json.loads(unknown["content"][0]["text"])["message"] == "unknown tool"
+
+
+def test_schema_newer_answers_503_and_stays_up(tmp_path) -> None:
+    import sqlite3
+
+    from stdio_box.catalog import build_catalog
+    from stdio_box.http_app import UnavailableForwarder, build_app
+    from stdio_box.provider import load_provider
+    from stdio_box.secrets import BoxSecrets
+
+    data = tmp_path / "data"
+    data.mkdir()
+    conn = sqlite3.connect(data / "box.sqlite3")
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    conn.execute("INSERT INTO meta (key, value) VALUES ('schema_version', '99')")
+    conn.commit()
+    conn.close()
+    provider = load_provider(ECHO_DIR)
+    snapshot = json.loads((ECHO_DIR / "tools.snapshot.json").read_text(encoding="utf-8"))
+    catalog = build_catalog(snapshot, provider)
+    config = make_config(data_dir=str(data), store_key="k" * 32)
+    app = build_app(
+        config,
+        provider,
+        catalog,
+        UnavailableForwarder(),
+        creds=None,
+        identity_keys=test_identity_keys(),
+        open_secrets=lambda: BoxSecrets.open(
+            provider=provider,
+            data_dir=data,
+            store_key=config.store_key,
+        ),
+    )
+    with TestClient(app, base_url="http://echo") as client:
+        health = client.get("/healthz")
+        assert health.status_code == 503
+        assert health.json()["store"] == "schema_newer"
+        called = _call(client, "who", make_token(tool="who"))
+        assert called["isError"] is True
+        created = _call(client, "creds_profile_create", make_token(tool="creds_profile_create"))
+        assert json.loads(created["content"][0]["text"])["code"] == "not_available"
 
 
 def _call(client: TestClient, name: str, token: str) -> dict:

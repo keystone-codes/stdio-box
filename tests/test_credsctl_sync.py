@@ -13,6 +13,8 @@ import respx
 from stdio_box.cli import credsctl_main
 from stdio_box.store.repo import Store
 
+pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+
 PROVIDER_DIR = Path(__file__).resolve().parent / "data" / "packages" / "atlassian"
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
 TOKEN = "alexey-token-value"

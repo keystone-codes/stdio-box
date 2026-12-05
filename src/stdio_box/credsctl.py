@@ -19,6 +19,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import anyio
+
 from stdio_box.checks import run_checks, variant_title
 from stdio_box.desired import (
     SYNC_MARK,
@@ -36,6 +38,8 @@ from stdio_box.desired import (
 )
 from stdio_box.desired import DesiredError as _Input
 from stdio_box.provider import Provider, ProviderError, load_provider
+from stdio_box.secrets import BoxSecrets
+from stdio_box.store.boxdb import BoxDb
 from stdio_box.store.errors import (
     BindingExists,
     BindingNotFound,
@@ -58,8 +62,7 @@ _USAGE = """usage: credsctl [--json] <command> [<args>]
        credsctl bindings
        credsctl sync --file <path|-> [--dry-run] [--prune] [--no-check]
        credsctl store status
-       credsctl store rekey --old-key-file <path|->
-       credsctl audit [--since 24h] [--profile <id>] [--event <name>]
+       credsctl audit [--since 24h] [--profile <id>] [--event <name>] [--secrets]
        credsctl snapshot list
        credsctl snapshot export <id>
        credsctl status"""
@@ -86,9 +89,10 @@ _HELP = {
         "  --no-check  write without running the variant's checks\n"
         "Exit 0 done, 3 invalid file (nothing written), 6 partly applied (see errors)."
     ),
-    "store status": "Key state, schema version, and profile counts.",
-    "store rekey": "Re-seal secrets that the current key cannot read, using the old key.",
-    "audit": "Audit rows, oldest first.",
+    "store status": (
+        "Key state, schema versions, backend, and how many profiles need their secrets again."
+    ),
+    "audit": "Audit rows, oldest first. --secrets reads the secret-store journal.",
     "snapshot list": "Stored tools/list snapshots, newest first.",
     "snapshot export": "Print one stored snapshot as it was stored.",
     "status": "The running wrapper's status row.",
@@ -142,7 +146,7 @@ def credsctl_main(argv: list[str] | None = None) -> None:
     # Drop before any file or database is opened.
     _drop_root()
     try:
-        result = _dispatch(rest)
+        result = anyio.run(_dispatch_async, rest)
     except _Usage as exc:
         _exit(json_mode, ok=False, code=2, error=_error("usage", exc.message), result=None)
     except _Rejected as exc:
@@ -180,52 +184,54 @@ def credsctl_main(argv: list[str] | None = None) -> None:
         _exit(json_mode, ok=True, code=0, error=None, result=result)
 
 
-def _dispatch(args: list[str]) -> dict:
+async def _dispatch_async(args: list[str]) -> dict:
     command = args[0]
     rest = args[1:]
     if command == "profile":
-        return _profile(rest)
+        return await _profile(rest)
     if command == "bind":
-        return _bind(rest)
+        return await _bind(rest)
     if command == "unbind":
-        return _unbind(rest)
+        return await _unbind(rest)
     if command == "bindings":
-        return _bindings(rest)
+        return await _bindings(rest)
     if command == "sync":
-        return _sync(rest)
+        raise _Unavailable("credsctl sync arrives in the next build")
     if command == "store":
-        return _store(rest)
+        return await _store(rest)
     if command == "audit":
-        return _audit_command(rest)
+        return await _audit_command(rest)
     if command == "snapshot":
-        return _snapshot(rest)
+        return await _snapshot(rest)
     if command == "status":
-        return _status(rest)
+        return await _status(rest)
     raise _Usage(_USAGE)
 
 
-def _profile(args: list[str]) -> dict:
+async def _profile(args: list[str]) -> dict:
     if not args:
         raise _Usage(_USAGE)
     action = args[0]
     if action == "list":
         if args[1:]:
             raise _Usage(_USAGE)
-        store = _open_store()
+        secrets = await _open_secrets()
         try:
-            return {"profiles": [_public_profile(profile) for profile in store.list_profiles()]}
+            return {
+                "profiles": [_public_profile(profile) for profile in await secrets.list_profiles()]
+            }
         finally:
-            store.close()
+            await secrets.close()
     if action == "delete":
         if len(args) != 2:
             raise _Usage(_USAGE)
-        return _delete_profile(args[1])
+        return await _delete_profile(args[1])
     if action == "import":
-        return _import_profile(args[1:])
+        return await _import_profile(args[1:])
     raise _Usage(_USAGE)
 
 
-def _import_profile(args: list[str]) -> dict:
+async def _import_profile(args: list[str]) -> dict:
     flags, positional = _parse_flags(
         args,
         options={"--variant", "--from-file", "--description"},
@@ -283,45 +289,44 @@ def _import_profile(args: list[str]) -> dict:
             secret[name] = value
         else:
             public[name] = value
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
-        existing = store.get_profile(profile_id)
+        existing = await secrets.get_profile(profile_id)
         if existing is not None and flags["--if-absent"]:
             raise _Exists("profile already exists")
         check_result = None
         if not flags["--no-check"]:
-            check_result = asyncio.run(
-                run_checks(
-                    provider,
-                    variant,
-                    {**public, **secret},
-                    instances=None,
-                    config=url_policy_from_mapping(os.environ),
-                )
+            check_result = await run_checks(
+                provider,
+                variant,
+                {**public, **secret},
+                instances=None,
+                config=url_policy_from_mapping(os.environ),
             )
             if check_result.ok is False:
                 raise _Rejected(_rejection_message(variant, check_result))
-        if existing is None:
-            try:
-                store.create_profile(
-                    profile_id, provider.name, variant.name, public, description, _ACTOR
-                )
-            except ProfileExists as exc:
-                raise _Exists("profile already exists") from exc
-            store.put_secrets(profile_id, secret, _ACTOR, version=1)
-            action = "created"
-        else:
-            store.rotate_profile(
+        kept_description = description
+        kept_managed = None
+        if existing is not None:
+            kept_description = description if description is not None else existing.description
+            kept_managed = existing.managed_by
+        try:
+            await secrets.put_profile(
                 profile_id,
                 variant=variant.name,
                 public_fields=public,
                 secrets=secret,
+                description=kept_description,
+                managed_by=kept_managed,
                 by=_ACTOR,
-                description=description,
+                identity=None,
+                create_only=bool(flags["--if-absent"]),
             )
-            action = "rotated"
+        except ProfileExists as exc:
+            raise _Exists("profile already exists") from exc
+        action = "created" if existing is None else "rotated"
         if check_result is not None:
-            store.set_check(
+            await secrets.set_check(
                 profile_id,
                 check_result.ok,
                 check_result.identity,
@@ -335,31 +340,34 @@ def _import_profile(args: list[str]) -> dict:
             "check": check,
             "ignored": ignored,
         }
-        store.record(
-            "admin",
-            sub=_ACTOR,
-            outcome="ok",
-            profile_id=profile_id,
-            detail={
-                "action": action,
-                "check": check,
-                "command": "profile import",
-                "ignored": ignored,
-                "variant": variant.name,
-            },
+        database = _database(secrets)
+        await anyio.to_thread.run_sync(
+            lambda: database.record(
+                "admin",
+                sub=_ACTOR,
+                outcome="ok",
+                profile_id=profile_id,
+                detail={
+                    "action": action,
+                    "check": check,
+                    "command": "profile import",
+                    "ignored": ignored,
+                    "variant": variant.name,
+                },
+            )
         )
         return result
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _delete_profile(profile_id: str) -> dict:
+async def _delete_profile(profile_id: str) -> dict:
     provider = _load_provider()
     check_profile_id(profile_id, provider.name)
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
         try:
-            store.delete_profile(profile_id)
+            await secrets.delete_profile(profile_id, identity=None)
         except ProfileNotFound as exc:
             raise _Input("profile_not_found", "profile not found") from exc
         except ProfileInUse as exc:
@@ -368,19 +376,22 @@ def _delete_profile(profile_id: str) -> dict:
                 "profile is bound and cannot be deleted",
                 {"subjects": exc.subjects},
             ) from exc
-        store.record(
-            "admin",
-            sub=_ACTOR,
-            outcome="ok",
-            profile_id=profile_id,
-            detail={"command": "profile delete"},
+        database = _database(secrets)
+        await anyio.to_thread.run_sync(
+            lambda: database.record(
+                "admin",
+                sub=_ACTOR,
+                outcome="ok",
+                profile_id=profile_id,
+                detail={"command": "profile delete"},
+            )
         )
         return {"profile": profile_id, "deleted": True}
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _bind(args: list[str]) -> dict:
+async def _bind(args: list[str]) -> dict:
     flags, positional = _parse_flags(args, options={"--position"}, switches={"--replace"})
     if len(positional) != 2:
         raise _Usage("usage: credsctl bind <subject> <profile> [--replace] [--position N]")
@@ -388,16 +399,15 @@ def _bind(args: list[str]) -> dict:
     position = _position(flags["--position"])
     provider = _load_provider()
     check_profile_id(profile_id, provider.name)
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
         try:
-            outcome = store.bind(
-                provider.name,
+            outcome = await secrets.bind(
                 subject,
                 profile_id,
-                _ACTOR,
                 replace=bool(flags["--replace"]),
                 position=position,
+                identity=None,
             )
         except ValueError as exc:
             raise _Input("invalid_argument", str(exc)) from exc
@@ -416,56 +426,62 @@ def _bind(args: list[str]) -> dict:
             "replaced": outcome.replaced,
             "position": outcome.position,
         }
-        store.record(
-            "admin",
-            sub=_ACTOR,
-            outcome="ok",
-            profile_id=profile_id,
-            detail={
-                "command": "bind",
-                "position": outcome.position,
-                "replaced": outcome.replaced,
-                "subject": normalized,
-            },
+        database = _database(secrets)
+        await anyio.to_thread.run_sync(
+            lambda: database.record(
+                "admin",
+                sub=_ACTOR,
+                outcome="ok",
+                profile_id=profile_id,
+                detail={
+                    "command": "bind",
+                    "position": outcome.position,
+                    "replaced": outcome.replaced,
+                    "subject": normalized,
+                },
+            )
         )
         return result
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _unbind(args: list[str]) -> dict:
+async def _unbind(args: list[str]) -> dict:
     if len(args) != 1:
         raise _Usage("usage: credsctl unbind <subject>")
     subject = args[0]
     provider = _load_provider()
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
         try:
-            removed = store.unbind(provider.name, subject)
+            removed = await secrets.unbind(subject, identity=None)
         except ValueError as exc:
             raise _Input("invalid_argument", str(exc)) from exc
         except BindingNotFound as exc:
             raise _Input("binding_not_found", "binding not found") from exc
         normalized = normalize_subject(subject)
-        store.record(
-            "admin",
-            sub=_ACTOR,
-            outcome="ok",
-            profile_id=removed,
-            detail={"command": "unbind", "subject": normalized},
+        database = _database(secrets)
+        await anyio.to_thread.run_sync(
+            lambda: database.record(
+                "admin",
+                sub=_ACTOR,
+                outcome="ok",
+                profile_id=removed,
+                detail={"command": "unbind", "subject": normalized},
+            )
         )
         return {"subject": normalized, "removed_profile": removed}
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _bindings(args: list[str]) -> dict:
+async def _bindings(args: list[str]) -> dict:
     if args:
         raise _Usage(_USAGE)
     provider = _load_provider()
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
-        found = store.bindings(provider.name)
+        found = await secrets.bindings()
         default = None if found.default is None else {"profile": found.default.profile_id}
         return {
             "user": [{"subject": item.subject, "profile": item.profile_id} for item in found.user],
@@ -476,7 +492,7 @@ def _bindings(args: list[str]) -> dict:
             "default": default,
         }
     finally:
-        store.close()
+        await secrets.close()
 
 
 def _sync(args: list[str]) -> dict:
@@ -679,76 +695,68 @@ def _sync_audit(store: Store, profile_id: str | None, detail: dict) -> None:
     )
 
 
-def _store(args: list[str]) -> dict:
+async def _store(args: list[str]) -> dict:
     if not args:
         raise _Usage(_USAGE)
+    if args[0] == "rekey":
+        raise _Usage('moved: keystone-secrets rekey — see README, "Changing the key"')
     if args[0] == "status" and len(args) == 1:
         provider = _load_provider()
-        store = _open_store(provider)
+        secrets = await _open_secrets(provider)
         try:
-            profiles = store.list_profiles()
+            profiles = await secrets.list_profiles()
+            report = await secrets.health()
+            database = _database(secrets)
+            schema_version = await anyio.to_thread.run_sync(database.schema_version)
             return {
-                "key_state": store.key_state,
-                "schema_version": store.schema_version(),
+                "key_state": secrets.key_state,
+                "schema_version": schema_version,
+                "secrets_schema_version": report.schema_version,
+                "backend": "local-sqlite",
                 "profiles": len(profiles),
                 "needs_reentry": sum(1 for profile in profiles if profile.state == "needs_reentry"),
             }
         finally:
-            store.close()
-    if args[0] == "rekey":
-        flags, positional = _parse_flags(args[1:], options={"--old-key-file"}, switches=set())
-        if positional or flags["--old-key-file"] is None:
-            raise _Usage("usage: credsctl store rekey --old-key-file <path|->")
-        old_key = read_private_file(flags["--old-key-file"]).strip()
-        if not old_key:
-            raise _Input("invalid_argument", "old key file is empty")
-        provider = _load_provider()
-        store = _open_store(provider)
-        try:
-            try:
-                store.rekey(old_key)
-            except SecretUnreadable as exc:
-                raise _Input("invalid_argument", "old key cannot read the stored secrets") from exc
-            store.record(
-                "admin",
-                sub=_ACTOR,
-                outcome="ok",
-                detail={"command": "store rekey"},
-            )
-            return {"key_state": store.key_state}
-        finally:
-            store.close()
+            await secrets.close()
     raise _Usage(_USAGE)
 
 
-def _audit_command(args: list[str]) -> dict:
+async def _audit_command(args: list[str]) -> dict:
     flags, positional = _parse_flags(
-        args, options={"--since", "--profile", "--event"}, switches=set()
+        args, options={"--since", "--profile", "--event"}, switches={"--secrets"}
     )
     if positional:
-        raise _Usage("usage: credsctl audit [--since 24h] [--profile <id>] [--event <name>]")
+        raise _Usage(
+            "usage: credsctl audit [--since 24h] [--profile <id>] [--event <name>] [--secrets]"
+        )
     since = None if flags["--since"] is None else _since_stamp(flags["--since"])
     provider = _load_provider()
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
-        store.purge()
-        events = store.list_audit(
-            since=since, profile_id=flags["--profile"], event=flags["--event"]
+        await secrets.purge()
+        if flags["--secrets"]:
+            return {"events": await _secret_events(secrets, provider, flags, since)}
+        database = _database(secrets)
+        events = await anyio.to_thread.run_sync(
+            lambda: database.list_audit(
+                since=since, profile_id=flags["--profile"], event=flags["--event"]
+            )
         )
         return {"events": events}
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _snapshot(args: list[str]) -> dict:
+async def _snapshot(args: list[str]) -> dict:
     """``list`` shows stored tool snapshots without their JSON. ``export`` returns one.
 
     Without ``--json``, ``export`` prints the stored JSON exactly as stored.
     """
     if args == ["list"]:
         provider = _load_provider()
-        store = _open_store(provider)
+        secrets = await _open_secrets(provider)
         try:
+            rows = await anyio.to_thread.run_sync(_database(secrets).list_tool_snapshots)
             return {
                 "snapshots": [
                     {
@@ -757,39 +765,41 @@ def _snapshot(args: list[str]) -> dict:
                         "taken_at": item.taken_at,
                         "profile": item.profile,
                     }
-                    for item in store.list_tool_snapshots()
+                    for item in rows
                 ]
             }
         finally:
-            store.close()
+            await secrets.close()
     if len(args) == 2 and args[0] == "export":
         raw = args[1]
         provider = _load_provider()
-        store = _open_store(provider)
+        secrets = await _open_secrets(provider)
         try:
             found = None
             if raw.isdigit() and raw.isascii():
-                found = store.get_tool_snapshot(int(raw))
+                found = await anyio.to_thread.run_sync(
+                    _database(secrets).get_tool_snapshot, int(raw)
+                )
             if found is None:
                 raise _Input("snapshot_not_found", "snapshot not found")
             return {"id": found.id, "sha256": found.sha256, "snapshot": found.body}
         finally:
-            store.close()
+            await secrets.close()
     raise _Usage("usage: credsctl snapshot list | credsctl snapshot export <id>")
 
 
-def _status(args: list[str]) -> dict:
+async def _status(args: list[str]) -> dict:
     if args:
         raise _Usage(_USAGE)
     provider = _load_provider()
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
-        document = store.read_status()
+        document = await anyio.to_thread.run_sync(_database(secrets).read_status)
         if document is None:
             return {"status": "not running"}
         return document
     finally:
-        store.close()
+        await secrets.close()
 
 
 def _rejection_message(variant, result) -> str:
@@ -840,6 +850,78 @@ def _load_provider() -> Provider:
     if loaded.name != name:
         raise _Usage("BOX_PROVIDER does not match the provider directory")
     return loaded
+
+
+async def _secret_events(
+    secrets: BoxSecrets, provider: Provider, flags: dict, since: str | None
+) -> list[dict]:
+    from keystone_secrets.protocol import AuditFilter
+
+    from stdio_box.secrets import profile_namespace, profile_ref
+
+    since_at = None
+    if since is not None:
+        since_at = datetime.strptime(since, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    ref = None
+    if flags["--profile"] is not None:
+        try:
+            ref = profile_ref(provider.name, flags["--profile"]).key()
+        except ValueError as exc:
+            raise _Input("invalid_argument", str(exc)) from exc
+    events = await secrets.audit(
+        AuditFilter(
+            namespace=profile_namespace(provider.name),
+            since=since_at,
+            ref=ref,
+            event=flags["--event"],
+        )
+    )
+    rows = []
+    for event in events:
+        rows.append(
+            {
+                "at": event.at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "event": event.event,
+                "ref": event.ref,
+                "service": event.service,
+                "person_hash": event.person_hash,
+                "person_verified": event.person_verified,
+                "purpose": event.purpose,
+                "outcome": event.outcome,
+                "code": event.code,
+            }
+        )
+    return rows
+
+
+def _database(secrets: BoxSecrets) -> BoxDb:
+    database = secrets.db
+    if database is None:
+        raise StoreSchemaNewer(0, 0)
+    return database
+
+
+async def _open_secrets(provider: Provider | None = None) -> BoxSecrets:
+    if provider is None:
+        provider = _load_provider()
+    data_dir = os.environ.get("BOX_DATA_DIR", "/data")
+    store_key = os.environ.get("BOX_STORE_KEY")
+    if not store_key:
+        raise _Usage("BOX_STORE_KEY is required")
+    if len(store_key.encode("utf-8")) < 32:
+        raise _Usage("BOX_STORE_KEY must be at least 32 bytes")
+    try:
+        opened = await BoxSecrets.open(
+            provider=provider,
+            data_dir=Path(data_dir),
+            store_key=store_key,
+        )
+    except OSError as exc:
+        raise _Unavailable("the store could not be opened") from exc
+    if opened.schema_newer:
+        await opened.close()
+        raise StoreSchemaNewer(0, 0)
+    return opened
 
 
 def _open_store(provider: Provider | None = None) -> Store:

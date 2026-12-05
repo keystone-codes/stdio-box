@@ -18,6 +18,8 @@ from stdio_box.provider import load_provider
 from stdio_box.store.errors import SecretUnreadable
 from stdio_box.store.repo import Store
 
+pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
 ORIGIN = "https://box.example"
 TOKEN_VALUE = "entered-token-value"

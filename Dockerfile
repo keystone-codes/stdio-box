@@ -11,6 +11,10 @@ COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 COPY schemas ./schemas
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
 RUN uv sync --frozen --no-dev --no-editable
 
 # ghcr.io/astral-sh/uv:0.13.1 — distroless image, binary at /uv

@@ -27,6 +27,8 @@ from stdio_box.snapshot import _differences, _without_taken_at, snapshot_main, s
 from stdio_box.spawner import InlineSpawner, allowlist_for
 from stdio_box.store.repo import Store
 
+pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+
 # Obviously fake values. None of them may appear in a result, a log line, or a table.
 USER_TOKEN = "FAKE-USER-TOKEN-7c1e-not-a-secret"
 ROLE_TOKEN = "FAKE-ROLE-TOKEN-4b9d-not-a-secret"

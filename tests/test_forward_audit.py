@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from tests.support.routing import make_runtime, open_store, person, seed
+from tests.support.routing import make_runtime, open_secrets, person, seed
 
 from stdio_box.store.audit import list_events
 
@@ -26,9 +26,9 @@ async def test_calls_are_audited_without_secrets(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("DEBUG")
-    store = open_store(tmp_path)
-    profile_id = seed(store, "ann", TOKEN, "user:ann@example.com")
-    _provider, _catalog, manager, forwarder = make_runtime(tmp_path, store)
+    secrets = await open_secrets(tmp_path)
+    profile_id = await seed(secrets, "ann", TOKEN, "user:ann@example.com")
+    _provider, _catalog, manager, forwarder = make_runtime(tmp_path, secrets)
     async with manager.run():
         ok = await forwarder.call(person("ann@example.com", tool="who", jti="ok"), "who", "who", {})
         refused = await forwarder.call(
@@ -46,7 +46,8 @@ async def test_calls_are_audited_without_secrets(
     assert not ok.isError
     assert refused.isError
     assert failed.isError
-    rows = _events(store.path)
+    assert secrets.db is not None
+    rows = _events(secrets.db.path)
     by_jti = {row["jti"]: row for row in rows}
     assert by_jti["ok"]["event"] == "call"
     assert by_jti["ok"]["outcome"] == "ok"
@@ -64,4 +65,4 @@ async def test_calls_are_audited_without_secrets(
     assert by_jti["bad"]["duration_ms"] >= 0
     blob = json.dumps(rows) + caplog.text
     assert TOKEN not in blob
-    store.close()
+    await secrets.close()

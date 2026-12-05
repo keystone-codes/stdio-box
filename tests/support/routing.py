@@ -11,8 +11,8 @@ from stdio_box.catalog import Catalog, build_catalog
 from stdio_box.forward import StoreForwarder
 from stdio_box.instances import InstanceManager
 from stdio_box.provider import Provider, load_provider
+from stdio_box.secrets import BoxSecrets
 from stdio_box.spawner import InlineSpawner, allowlist_for
-from stdio_box.store.repo import Store
 
 ECHO_DIR = Path(__file__).resolve().parents[1] / "data" / "packages" / "echo"
 ECHO_SERVER = Path(__file__).resolve().parent / "echo_server.py"
@@ -29,16 +29,17 @@ def load_echo() -> tuple[Provider, Catalog, frozenset[str]]:
     return provider, catalog, names
 
 
-def open_store(tmp_path: Path) -> Store:
-    return Store.open(
-        tmp_path / "data",
-        STORE_KEY,
-        field_names=["ECHO_URL", "ECHO_TOKEN", "ECHO_EXTRA"],
+async def open_secrets(tmp_path: Path) -> BoxSecrets:
+    provider, _catalog, _names = load_echo()
+    return await BoxSecrets.open(
+        provider=provider,
+        data_dir=tmp_path / "data",
+        store_key=STORE_KEY,
     )
 
 
-def seed(
-    store: Store,
+async def seed(
+    secrets: BoxSecrets,
     name: str,
     token: str,
     subject: str | None,
@@ -48,13 +49,21 @@ def seed(
 ) -> str:
     profile_id = f"echo/{name}"
     public = {"ECHO_URL": "https://echo.invalid"}
-    secrets = {"ECHO_TOKEN": token}
+    secret_fields = {"ECHO_TOKEN": token}
     if variant == "full":
-        secrets["ECHO_EXTRA"] = extra
-    store.create_profile(profile_id, "echo", variant, public, None, "tester")
-    store.put_secrets(profile_id, secrets, "tester", version=1)
+        secret_fields["ECHO_EXTRA"] = extra
+    await secrets.put_profile(
+        profile_id,
+        variant=variant,
+        public_fields=public,
+        secrets=secret_fields,
+        description=None,
+        managed_by=None,
+        by="tester",
+        identity=None,
+    )
     if subject is not None:
-        store.bind("echo", subject, profile_id, "tester")
+        await secrets.bind(subject, profile_id)
     return profile_id
 
 
@@ -85,7 +94,7 @@ def person(
 
 def make_runtime(
     tmp_path: Path,
-    store: Store,
+    secrets: BoxSecrets,
     *,
     max_instances: int = 8,
     idle_seconds: float = 600,
@@ -99,7 +108,7 @@ def make_runtime(
     spawner = InlineSpawner(allowlist_for(argv[0]), slot_root=str(tmp_path))
     manager = InstanceManager(
         spawner,
-        store,
+        secrets,
         provider,
         catalog,
         argv,
@@ -110,7 +119,7 @@ def make_runtime(
         slot_root=str(tmp_path),
     )
     forwarder = StoreForwarder(
-        store,
+        secrets,
         provider,
         catalog,
         manager,

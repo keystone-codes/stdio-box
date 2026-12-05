@@ -9,7 +9,7 @@ from stdio_box.refusals import (
     PROFILE_NEEDS_REENTRY,
     Refusal,
 )
-from stdio_box.store.repo import Binding, Profile, Store
+from stdio_box.secrets import Binding, BoxSecrets, Profile
 
 
 def no_credentials_refusal(provider: Provider) -> Refusal:
@@ -60,12 +60,14 @@ class Resolution:
         self.profile = profile
 
 
-def resolve(store: Store, provider: Provider, identity: KeystoneIdentity) -> Resolution:
+async def resolve(
+    secrets: BoxSecrets, provider: Provider, identity: KeystoneIdentity
+) -> Resolution:
     """Apply user, then ordered roles, then default. Roles are read once, here."""
     roles: tuple[str, ...] = ()
     if identity.rbac != "off":
         roles = identity.roles
-    match = store.lookup(provider.name, identity.sub, roles)
+    match = await secrets.lookup(identity.sub, roles)
     if match is None:
         return Resolution(None, None, None, (), no_credentials_refusal(provider), None)
     refusal = None

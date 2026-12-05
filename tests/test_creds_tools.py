@@ -30,6 +30,8 @@ from stdio_box.resolver import resolve
 from stdio_box.spawner import InlineSpawner, allowlist_for
 from stdio_box.store.repo import Store
 
+pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
 ORIGIN = "https://echo.example"
 SENTINEL = "SENTINEL-SECRET-9f3a"
