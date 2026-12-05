@@ -13,9 +13,8 @@ from stdio_box.http_app import Forwarder, UnavailableForwarder, build_app
 from stdio_box.installed import InstalledServer
 from stdio_box.logs import configure_logging
 from stdio_box.provider import Provider, ProviderError, load_provider
+from stdio_box.secrets import BoxSecrets
 from stdio_box.snapshot import snapshot_main
-from stdio_box.store.errors import StoreSchemaNewer
-from stdio_box.store.repo import Store
 
 _USAGE = """usage: stdio-box validate-provider <provider-directory>
        stdio-box launch
@@ -112,49 +111,36 @@ def serve_http(spawner: object | None = None, installed: InstalledServer | None 
     except CatalogError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from exc
-    store, schema_newer = _open_store(config, provider)
-    forwarder, whoami, background, form_stats = _routing(
-        config, provider, catalog, snapshot, store, spawner, installed
-    )
-    creds = None
-    if store is not None and form_stats is not None:
-        from stdio_box.catalog import Catalog
-        from stdio_box.creds_tools import CredsDeps
-        from stdio_box.instances import InstanceManager
-
-        if isinstance(form_stats, InstanceManager) and isinstance(catalog, Catalog):
-            creds = CredsDeps(config, store, form_stats, catalog)
     app = build_app(
         config,
         provider,
         catalog,
-        forwarder,
-        store,
-        schema_newer=schema_newer,
-        whoami=whoami,
-        background=background,
-        form_stats=form_stats,
-        creds=creds,
+        UnavailableForwarder(),
+        creds=None,
+        open_secrets=lambda: BoxSecrets.open(
+            provider=provider,
+            data_dir=Path(config.data_dir),
+            store_key=config.store_key,
+        ),
+        wire=lambda secrets: _wire(
+            config, provider, catalog, snapshot, secrets, spawner, installed
+        ),
     )
-    try:
-        uvicorn.run(app, host="0.0.0.0", port=config.port)
-    finally:
-        if store is not None:
-            store.close()
+    uvicorn.run(app, host="0.0.0.0", port=config.port)
 
 
-def _routing(
+def _wire(
     config: Config,
     provider: Provider,
     catalog: object,
     snapshot: object,
-    store: Store | None,
+    secrets: BoxSecrets,
     spawner: object | None,
     installed: InstalledServer | None,
-) -> tuple[Forwarder, object, object, object | None]:
-    """Build the call forwarder. A store that did not open keeps the placeholder."""
-    if store is None:
-        return UnavailableForwarder(), None, None, None
+) -> tuple[Forwarder, object, object]:
+    """Build the call forwarder once the secret store is open."""
+    if secrets.schema_newer:
+        return UnavailableForwarder(), None, None
     argv = _child_argv(config, installed)
     child = spawner
     if child is None and argv:
@@ -162,19 +148,19 @@ def _routing(
 
         child = InlineSpawner(allowlist_for(argv[0]))
     if child is None or not argv:
-        return UnavailableForwarder(), None, None, None
+        return UnavailableForwarder(), None, None
     from stdio_box.catalog import Catalog
     from stdio_box.forward import StoreForwarder, render_whoami
     from stdio_box.instances import InstanceManager
     from stdio_box.resolver import resolve
 
     if not isinstance(catalog, Catalog):
-        return UnavailableForwarder(), None, None, None
+        return UnavailableForwarder(), None, None
     names = _snapshot_names(snapshot)
     slot_root = getattr(child, "slot_root", "/tmp/box")
     manager = InstanceManager(
         child,
-        store,
+        secrets,
         provider,
         catalog,
         argv,
@@ -185,7 +171,7 @@ def _routing(
         slot_root=str(slot_root),
     )
     forwarder = StoreForwarder(
-        store,
+        secrets,
         provider,
         catalog,
         manager,
@@ -193,19 +179,14 @@ def _routing(
     )
 
     async def _whoami(identity: object) -> object:
-        import anyio
-
         from stdio_box._vendor.keystone_identity import KeystoneIdentity
 
         if not isinstance(identity, KeystoneIdentity):
             raise RuntimeError("whoami requires an identity")
+        resolution = await resolve(secrets, provider, identity)
+        return render_whoami(provider, identity, resolution)
 
-        def _resolve() -> object:
-            return render_whoami(provider, identity, resolve(store, provider, identity))
-
-        return await anyio.to_thread.run_sync(_resolve)
-
-    return forwarder, _whoami, manager.run, manager
+    return forwarder, _whoami, manager.run
 
 
 def _child_argv(config: Config, installed: InstalledServer | None) -> list[str]:
@@ -229,25 +210,6 @@ def _snapshot_names(snapshot: object) -> frozenset[str]:
         if isinstance(item, dict) and isinstance(item.get("name"), str):
             names.append(item["name"])
     return frozenset(names)
-
-
-def _open_store(config: Config, provider: Provider) -> tuple[Store | None, bool]:
-    """Open the profile store once, before the HTTP server accepts requests.
-
-    A database newer than this process logs ``store_schema_newer`` inside the
-    migration and is not modified. The server still starts so ``/healthz`` can
-    answer 503. A key that does not match is not an error: the store opens with
-    ``key_state`` ``key_mismatch``.
-    """
-    try:
-        store = Store.open(
-            config.data_dir,
-            config.store_key,
-            field_names=[field.name for field in provider.fields],
-        )
-    except StoreSchemaNewer:
-        return None, True
-    return store, False
 
 
 def _policy_example(argv: list[str]) -> int:

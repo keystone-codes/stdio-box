@@ -5,6 +5,10 @@
 ### Changed (breaking)
 
 - `X-Keystone-Identity` is verified only as ES256 against Keystone-MCP's JWKS. `BOX_IDENTITY_SECRET` is removed. New settings: `BOX_IDENTITY_JWKS_URL` and `BOX_IDENTITY_ISSUER`. The gateway registry entry for this box uses `auth.identity_alg: ES256`.
+- Profiles, bindings and secret reads move to `keystone-secrets` (`local-sqlite`).
+- The previous `box.sqlite3` is renamed, and accounts are entered again.
+- `credsctl store rekey` is removed. Change the key with `keystone-secrets rekey`.
+- `credsctl audit --secrets` lists the secret-store journal.
 
 ## [0.3.3] - 2026-11-11
 

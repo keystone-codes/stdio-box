@@ -17,6 +17,7 @@ import mcp.types as types
 from mcp import ClientSession
 from mcp.shared.exceptions import McpError
 
+from stdio_box._vendor.keystone_identity import KeystoneIdentity
 from stdio_box.catalog import Catalog
 from stdio_box.child_io import open_child_session
 from stdio_box.ids import slot_cwd
@@ -31,10 +32,10 @@ from stdio_box.refusals import (
 )
 from stdio_box.resolver import reentry_refusal, retry_after_seconds
 from stdio_box.runtime import get_install, get_isolation, note_child_isolation
+from stdio_box.secrets import BoxPurpose, BoxSecrets, Profile
 from stdio_box.spawner import ChildHandle, SpawnerError
 from stdio_box.stderr import StderrPump, stderr_suppressed_total
-from stdio_box.store.errors import SecretUnreadable
-from stdio_box.store.repo import Profile, Store
+from stdio_box.store.errors import ProfileNotFound, SecretUnreadable
 
 _LOG = logging.getLogger("stdio_box.instances")
 
@@ -166,7 +167,7 @@ class InstanceManager:
     def __init__(
         self,
         spawner: Spawner,
-        store: Store,
+        secrets: BoxSecrets,
         provider: Provider,
         catalog: Catalog,
         argv: list[str],
@@ -178,7 +179,7 @@ class InstanceManager:
         slot_root: str = "/tmp/box",
     ) -> None:
         self._spawner = spawner
-        self._store = store
+        self._secrets = secrets
         self._provider = provider
         self._catalog = catalog
         self._argv = list(argv)
@@ -310,14 +311,20 @@ class InstanceManager:
             "stderr_suppressed_total": stderr_suppressed_total.value,
             "forms_issued_total": self.forms_issued_total,
             "forms_submitted_total": dict(self.forms_submitted_total),
-            "store": {"key_state": self._store.key_state},
+            "store": {"key_state": self._secrets.key_state},
             "isolation": get_isolation(),
             "install": get_install(),
         }
 
-    async def ensure_running(self, profile: Profile) -> Instance:
+    async def ensure_running(
+        self,
+        profile: Profile,
+        *,
+        identity: KeystoneIdentity | None = None,
+        assertion: str | None = None,
+    ) -> Instance:
         async with await self._profile_lock(profile.id):
-            return await self._ensure_locked(profile)
+            return await self._ensure_locked(profile, identity=identity, assertion=assertion)
 
     async def restart_profile(self, profile_id: str) -> None:
         """Let in-flight calls finish, then stop. New calls wait for a new start."""
@@ -378,7 +385,13 @@ class InstanceManager:
             except Exception:
                 _LOG.warning("shutdown stop failed for %s", profile_id)
 
-    async def _ensure_locked(self, profile: Profile) -> Instance:
+    async def _ensure_locked(
+        self,
+        profile: Profile,
+        *,
+        identity: KeystoneIdentity | None = None,
+        assertion: str | None = None,
+    ) -> Instance:
         inst = self._current.get(profile.id)
         if inst is not None and inst.version != profile.version:
             self._failures.pop(profile.id, None)
@@ -401,14 +414,22 @@ class InstanceManager:
             and inst.session is not None
         ):
             return inst
-        return await self._start_locked(profile)
+        return await self._start_locked(profile, identity=identity, assertion=assertion)
 
-    async def _start_locked(self, profile: Profile) -> Instance:
+    async def _start_locked(
+        self,
+        profile: Profile,
+        *,
+        identity: KeystoneIdentity | None = None,
+        assertion: str | None = None,
+    ) -> Instance:
         if not self._argv:
             raise InstanceError(_failed(profile.id))
         try:
-            secrets = await anyio.to_thread.run_sync(lambda: self._store.read_secrets(profile.id))
-        except SecretUnreadable as exc:
+            secrets = await self._secrets.use_profile(
+                profile, BoxPurpose.LAUNCH, identity, assertion=assertion
+            )
+        except (SecretUnreadable, ProfileNotFound) as exc:
             raise InstanceError(reentry_refusal(profile)) from exc
         slot = await self._take_slot(profile.id)
         argv, env, masks = build_child_launch(
@@ -690,7 +711,7 @@ class InstanceManager:
             await self._stop_locked(inst, reason="crash", backoff=True)
 
     async def _restart_after_pings(self, profile_id: str) -> None:
-        profile = await anyio.to_thread.run_sync(lambda: self._store.get_profile(profile_id))
+        profile = await self._secrets.get_profile(profile_id)
         async with await self._profile_lock(profile_id):
             inst = self._current.get(profile_id)
             if inst is None or inst.state != "running":
@@ -779,6 +800,10 @@ class InstanceManager:
     async def _status_loop(self) -> None:
         try:
             while True:
+                try:
+                    await self._secrets.health()
+                except Exception:
+                    _LOG.warning("store health check failed")
                 await self._write_status()
                 await anyio.sleep(STATUS_INTERVAL_SECONDS)
         except anyio.get_cancelled_exc_class():
@@ -786,25 +811,21 @@ class InstanceManager:
 
     async def _write_status(self) -> None:
         body = self.snapshot()
-
-        def _write(payload: dict[str, object] = body) -> None:
-            self._store.write_status(payload)
-
         try:
-            await anyio.to_thread.run_sync(_write)
+            await anyio.to_thread.run_sync(self._secrets.db.write_status, body)
         except Exception:
             _LOG.warning("status snapshot failed")
 
     async def _revision_loop(self) -> None:
         try:
-            seen = await anyio.to_thread.run_sync(self._store.revision)
+            seen = await self._secrets.revision()
         except Exception:
             seen = 0
         try:
             while True:
                 await anyio.sleep(REVISION_POLL_SECONDS)
                 try:
-                    current = await anyio.to_thread.run_sync(self._store.revision)
+                    current = await self._secrets.revision()
                 except Exception:
                     _LOG.warning("revision read failed")
                     continue
@@ -820,9 +841,7 @@ class InstanceManager:
             if inst.state not in {"running", "starting", "backoff", "failed"}:
                 continue
             profile_id = inst.profile_id
-            profile = await anyio.to_thread.run_sync(
-                lambda profile_id=profile_id: self._store.get_profile(profile_id)
-            )
+            profile = await self._secrets.get_profile(profile_id)
             if profile is None or profile.state in {"needs_reentry", "awaiting_secrets"}:
                 await self._stop_profile(profile_id)
             elif profile.version != inst.version:
@@ -833,7 +852,7 @@ class InstanceManager:
             while True:
                 await anyio.sleep(AUDIT_PURGE_INTERVAL_SECONDS)
                 try:
-                    await anyio.to_thread.run_sync(self._store.purge)
+                    await self._secrets.purge()
                 except Exception:
                     _LOG.warning("audit purge failed")
         except anyio.get_cancelled_exc_class():
@@ -841,7 +860,7 @@ class InstanceManager:
 
     async def _record_instance(self, inst: Instance, code: str) -> None:
         def _write() -> None:
-            self._store.record(
+            self._secrets.db.record(
                 "instance",
                 outcome="ok",
                 code=code,

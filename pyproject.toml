@@ -15,6 +15,7 @@ dependencies = [
     "jsonschema>=4.23",
     "httpx>=0.28",
     "packaging>=24",
+    "keystone-secrets[postgres]",
 ]
 
 [project.scripts]
@@ -42,9 +43,9 @@ packages = ["src/stdio_box"]
 [tool.hatch.build.targets.wheel.force-include]
 "schemas/provider-v1.json" = "stdio_box/schemas/provider-v1.json"
 "src/stdio_box/store/migrations/0001_init.sql" = "stdio_box/store/migrations/0001_init.sql"
-"src/stdio_box/store/migrations/0002_tool_snapshots.sql" = "stdio_box/store/migrations/0002_tool_snapshots.sql"
-"src/stdio_box/store/migrations/0003_profile_managed_by.sql" = "stdio_box/store/migrations/0003_profile_managed_by.sql"
-"src/stdio_box/store/migrations/0004_desired_sets.sql" = "stdio_box/store/migrations/0004_desired_sets.sql"
+
+[tool.uv.sources]
+keystone-secrets = { git = "https://github.com/keystone-codes/keystone-secrets", rev = "1601bc51c88a4c859da9993f4888467b1ae0c58c" }
 
 [tool.ruff]
 target-version = "py312"

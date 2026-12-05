@@ -3,7 +3,7 @@
 from pathlib import Path
 
 import pytest
-from tests.support.routing import body, make_runtime, open_store, person, seed
+from tests.support.routing import body, make_runtime, open_secrets, person, seed
 
 
 @pytest.mark.asyncio
@@ -11,16 +11,16 @@ async def test_token_variant_refuses_extra_tool_without_a_child(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level("WARNING")
-    store = open_store(tmp_path)
-    seed(store, "ann", "token-ann-aaaaaa", "user:ann@example.com", variant="token")
-    seed(
-        store,
+    secrets = await open_secrets(tmp_path)
+    await seed(secrets, "ann", "token-ann-aaaaaa", "user:ann@example.com", variant="token")
+    await seed(
+        secrets,
         "full",
         "token-full-aaaaa",
         "user:full@example.com",
         variant="full",
     )
-    _provider, _catalog, manager, forwarder = make_runtime(tmp_path, store)
+    _provider, _catalog, manager, forwarder = make_runtime(tmp_path, secrets)
     async with manager.run():
         refused = await forwarder.call(
             person("ann@example.com", tool="extra_tool", jti="extra"),
@@ -48,4 +48,4 @@ async def test_token_variant_refuses_extra_tool_without_a_child(
         )
         assert not extra.isError
         assert body(extra)["name"] == "extra_tool"
-    store.close()
+    await secrets.close()

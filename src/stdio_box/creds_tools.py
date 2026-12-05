@@ -342,6 +342,7 @@ async def _providers(
     _identity: KeystoneIdentity,
     _arguments: dict[str, Any],
     _deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     fields = {field.name: field for field in provider.fields}
     variants = []
@@ -388,6 +389,7 @@ async def _later(
     _identity: KeystoneIdentity,
     _arguments: dict[str, Any],
     _deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     return _not_ready()
 
@@ -397,6 +399,7 @@ async def _profiles(
     _identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -430,6 +433,7 @@ async def _bindings(
     _identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -473,6 +477,7 @@ async def _create(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -600,6 +605,7 @@ async def _rotate(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -746,6 +752,7 @@ async def _delete(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -792,6 +799,7 @@ async def _bind(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -917,6 +925,7 @@ async def _unbind(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -970,6 +979,7 @@ async def _check(
     _identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -1051,6 +1061,7 @@ async def _snapshot_tools(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     """Take ``tools/list`` under the profile a provider call of this caller would use.
 
@@ -1202,6 +1213,7 @@ async def _desired_get(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     if deps is None:
         return _not_ready()
@@ -1244,6 +1256,7 @@ async def _desired_set(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     """Check the whole set, then store it as a new version. Nothing is applied."""
     if deps is None:
@@ -1334,6 +1347,7 @@ async def _sync(
     identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
+    assertion: str | None = None,
 ) -> types.CallToolResult:
     """Plan the newest stored set; with a matching ``confirm``, apply it.
 

@@ -9,12 +9,14 @@ import sqlite3
 import sys
 from pathlib import Path
 
+import anyio
 import httpx
 import pytest
 import respx
 
 from stdio_box.cli import credsctl_main
-from stdio_box.store.repo import Store
+from stdio_box.provider import load_provider
+from stdio_box.secrets import BoxPurpose, BoxSecrets
 
 PROVIDER_DIR = Path(__file__).resolve().parent / "data" / "packages" / "atlassian"
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
@@ -74,6 +76,25 @@ def _cloud() -> str:
 
 def _json(out: str) -> dict:
     return json.loads(out)
+
+
+def _inspect(box: Path, key: str, profile_id: str, provider_dir: Path) -> tuple[object, int]:
+    async def _run() -> tuple[object, int]:
+        provider = load_provider(provider_dir)
+        opened = await BoxSecrets.open(provider=provider, data_dir=box, store_key=key)
+        try:
+            if opened.db is None:
+                raise AssertionError("store did not open")
+            revision = opened.db.revision()
+            profile = await opened.get_profile(profile_id)
+            if profile is None:
+                return None, revision
+            values = await opened.use_profile(profile, BoxPurpose.LAUNCH, None)
+            return (profile, values), revision
+        finally:
+            await opened.close()
+
+    return anyio.run(_run)
 
 
 def test_import_from_stdin_and_from_a_mode_600_file(
@@ -139,9 +160,12 @@ def test_import_from_stdin_and_from_a_mode_600_file(
     assert _json(out)["result"]["check"] == "skipped"
     assert "quoted-token" not in out
 
-    store = Store.open(box, store_key, field_names=["JIRA_API_TOKEN"])
-    assert store.read_secrets("atlassian/stdin") == {"JIRA_API_TOKEN": TOKEN}
-    assert store.read_secrets("atlassian/quoted") == {"JIRA_API_TOKEN": QUOTED}
+    stdin_row, _revision = _inspect(box, store_key, "atlassian/stdin", PROVIDER_DIR)
+    quoted_row, _revision = _inspect(box, store_key, "atlassian/quoted", PROVIDER_DIR)
+    assert isinstance(stdin_row, tuple)
+    assert isinstance(quoted_row, tuple)
+    assert stdin_row[1] == {"JIRA_API_TOKEN": TOKEN}
+    assert quoted_row[1] == {"JIRA_API_TOKEN": QUOTED}
     listed_code, listed, listed_err = _invoke(["profile", "list", "--json"], capsys)
     assert listed_code == 0
     assert TOKEN not in listed and QUOTED not in listed and TOKEN not in listed_err
@@ -149,7 +173,6 @@ def test_import_from_stdin_and_from_a_mode_600_file(
     assert audit_code == 0
     assert TOKEN not in audit_out and "quoted-token" not in audit_out
     assert TOKEN not in audit_err
-    store.close()
 
 
 def test_variant_ambiguous_unknown_fields_and_if_absent(
@@ -199,10 +222,9 @@ def test_variant_ambiguous_unknown_fields_and_if_absent(
     assert _json(out)["result"]["variant"] == "jira_cloud"
     assert TOKEN not in out
 
-    store = Store.open(box, store_key)
-    before = store.revision()
-    assert store.read_secrets("atlassian/shared") == {"JIRA_API_TOKEN": TOKEN}
-    store.close()
+    shared_row, before = _inspect(box, store_key, "atlassian/shared", PROVIDER_DIR)
+    assert isinstance(shared_row, tuple)
+    assert shared_row[1] == {"JIRA_API_TOKEN": TOKEN}
     code, out, _err = _invoke(
         [
             "profile",
@@ -218,10 +240,10 @@ def test_variant_ambiguous_unknown_fields_and_if_absent(
     )
     assert code == 4
     assert _json(out)["error"]["id"] == "profile_exists"
-    store = Store.open(box, store_key)
-    assert store.revision() == before
-    assert store.read_secrets("atlassian/shared") == {"JIRA_API_TOKEN": TOKEN}
-    store.close()
+    shared_again, after = _inspect(box, store_key, "atlassian/shared", PROVIDER_DIR)
+    assert after == before
+    assert isinstance(shared_again, tuple)
+    assert shared_again[1] == {"JIRA_API_TOKEN": TOKEN}
 
 
 def test_loose_file_is_rejected(box: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -348,9 +370,8 @@ def test_import_rejected_token_writes_nothing(
     assert payload["error"]["id"] == "check_failed"
     assert "did not accept these values (HTTP 401)" in payload["error"]["message"]
     assert REJECTED not in out and REJECTED not in err
-    store = Store.open(box, os.environ["BOX_STORE_KEY"], field_names=["ECHO_TOKEN"])
-    assert store.get_profile("echo-http/main") is None
-    store.close()
+    missing, _revision = _inspect(box, os.environ["BOX_STORE_KEY"], "echo-http/main", ECHO_HTTP)
+    assert missing is None
 
 
 def test_import_no_check_writes_without_a_check(
@@ -379,9 +400,63 @@ def test_import_no_check_writes_without_a_check(
     assert err == ""
     assert _json(out)["result"]["check"] == "skipped"
     assert REJECTED not in out
-    store = Store.open(box, os.environ["BOX_STORE_KEY"])
-    profile = store.get_profile("echo-http/main")
-    assert profile is not None
+    stored, _revision = _inspect(box, os.environ["BOX_STORE_KEY"], "echo-http/main", ECHO_HTTP)
+    assert isinstance(stored, tuple)
+    profile, values = stored
     assert profile.last_check_ok is None
-    assert store.read_secrets("echo-http/main") == {"ECHO_TOKEN": REJECTED}
-    store.close()
+    assert values == {"ECHO_TOKEN": REJECTED}
+
+
+def test_store_rekey_removed(box: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = _invoke(["store", "rekey", "--old-key-file", "-", "--json"], capsys)
+    assert code == 2
+    assert err == ""
+    assert _json(out)["error"]["message"] == (
+        'moved: keystone-secrets rekey — see README, "Changing the key"'
+    )
+
+
+def test_audit_secrets(box: Path, store_key: str, capsys: pytest.CaptureFixture[str]) -> None:
+    path = box.parent / "jira.env"
+    _write_env(path, _jira_cloud())
+    code, _out, _err = _invoke(
+        ["profile", "import", "atlassian/shared", "--from-file", str(path), "--no-check", "--json"],
+        capsys,
+    )
+    assert code == 0
+    _inspect(box, store_key, "atlassian/shared", PROVIDER_DIR)
+    code, out, err = _invoke(["audit", "--secrets", "--json"], capsys)
+    assert code == 0
+    assert err == ""
+    events = _json(out)["result"]["events"]
+    names = [event["event"] for event in events]
+    assert "put" in names
+    assert "use" in names
+    assert TOKEN not in out
+    blob = json.dumps(events)
+    assert "person@example.com" not in blob
+    assert "cli:credsctl" not in blob
+
+
+def test_store_status_fields(box: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = _invoke(["store", "status", "--json"], capsys)
+    assert code == 0
+    assert err == ""
+    result = _json(out)["result"]
+    assert result["key_state"] == "ok"
+    assert result["schema_version"] == 1
+    assert isinstance(result["secrets_schema_version"], int)
+    assert result["backend"] == "local-sqlite"
+    assert result["profiles"] == 0
+    assert result["needs_reentry"] == 0
+
+
+def test_sync_not_in_this_build(box: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, _err = _invoke(
+        ["sync", "--file", str(box / "missing.yaml"), "--json"],
+        capsys,
+    )
+    assert code == 5
+    error = _json(out)["error"]
+    assert error["id"] == "store_unavailable"
+    assert error["message"] == "credsctl sync arrives in the next build"
