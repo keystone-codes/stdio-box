@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
-from tests.support.facade import TEST_STORE_KEY, make_config
+from tests.support.facade import TEST_STORE_KEY, make_config, test_identity_keys
 
 from stdio_box.catalog import build_catalog
 from stdio_box.http_app import UnavailableForwarder, build_app
@@ -76,7 +76,13 @@ def _app(tmp_path: Path, store: Store, provider, form_stats: object | None = Non
         command="uvx echo-server==0.0.0",
     )
     return build_app(
-        config, provider, catalog, UnavailableForwarder(), store, form_stats=form_stats
+        config,
+        provider,
+        catalog,
+        UnavailableForwarder(),
+        store,
+        form_stats=form_stats,
+        identity_keys=test_identity_keys(),
     )
 
 

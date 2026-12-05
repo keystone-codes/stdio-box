@@ -13,15 +13,15 @@ import uuid
 from pathlib import Path
 from urllib import error, request
 
-import jwt
 import pytest
+from tests.support.facade import make_token
+from tests.support.jwks_container import box_identity_env, start_jwks_container
 
 pytestmark = pytest.mark.integration
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = "stdio-box:dev"
 BEARER = "b" * 32
-SECRET = "s" * 32
 STORE_KEY = "k" * 32
 TOKEN_A = "integration-test-token-profile-a-0123456789"
 TOKEN_B = "integration-test-token-profile-b-0123456789"
@@ -57,15 +57,20 @@ CASES = (
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["provider"])
 def test_two_profiles_install_and_forward_child_error(case: dict) -> None:
     provider = case["provider"]
-    volume = f"stdio-box-{provider}-cache"
+    suffix = uuid.uuid4().hex[:8]
+    volume = f"dev-sb-0-{provider}-cache"
+    network = f"dev-sb-0-{provider}-{suffix}"
+    jwks_name = f"dev-sb-0-jwks-{provider}-{suffix}"
     subprocess.run(["docker", "volume", "rm", "-f", volume], check=False, capture_output=True)
     subprocess.run(["docker", "volume", "create", volume], check=True, capture_output=True)
+    subprocess.run(["docker", "network", "create", network], check=True, capture_output=True)
     first = ""
     second = ""
     stores: list[str] = []
     port = _free_port()
     try:
-        first = _start(case, port, volume, stores)
+        start_jwks_container(name=jwks_name, network=network, image=IMAGE)
+        first = _start(case, port, volume, network, stores)
         _wait_healthy(first, port, case["namespace"])
         _seed_profiles(first, case)
         _call_tool_retry(port, case, "a@example.test", jti_prefix="call-a")
@@ -81,7 +86,7 @@ def test_two_profiles_install_and_forward_child_error(case: dict) -> None:
         _remove(first)
         first = ""
 
-        second = _start(case, port, volume, stores)
+        second = _start(case, port, volume, network, stores)
         _wait_healthy(second, port, case["namespace"], timeout=120)
         install = _install_from_logs(second)
         assert install.get("from_cache") is True
@@ -90,14 +95,16 @@ def test_two_profiles_install_and_forward_child_error(case: dict) -> None:
             _remove(first)
         if second:
             _remove(second)
+        subprocess.run(["docker", "rm", "-f", jwks_name], check=False, capture_output=True)
+        subprocess.run(["docker", "network", "rm", network], check=False, capture_output=True)
         subprocess.run(
             ["docker", "volume", "rm", "-f", volume, *stores], check=False, capture_output=True
         )
 
 
-def _start(case: dict, port: int, volume: str, stores: list[str]) -> str:
-    name = f"stdio-box-{case['provider']}-{uuid.uuid4().hex[:8]}"
-    store = f"stdio-box-{case['provider']}-store-{uuid.uuid4().hex[:8]}"
+def _start(case: dict, port: int, volume: str, network: str, stores: list[str]) -> str:
+    name = f"dev-sb-0-{case['provider']}-{uuid.uuid4().hex[:8]}"
+    store = f"dev-sb-0-{case['provider']}-store-{uuid.uuid4().hex[:8]}"
     subprocess.run(["docker", "volume", "create", store], check=True, capture_output=True)
     stores.append(store)
     env = [
@@ -113,8 +120,7 @@ def _start(case: dict, port: int, volume: str, stores: list[str]) -> str:
         f"BOX_COMMAND={case['command']}",
         "-e",
         f"BOX_BEARER_TOKEN={BEARER}",
-        "-e",
-        f"BOX_IDENTITY_SECRET={SECRET}",
+        *box_identity_env(),
         "-e",
         f"BOX_IDENTITY_AUDIENCE={case['namespace']}",
         "-e",
@@ -123,7 +129,7 @@ def _start(case: dict, port: int, volume: str, stores: list[str]) -> str:
         f"BOX_PUBLIC_BASE_URL=https://{case['namespace']}.example",
     ]
     result = subprocess.run(
-        ["docker", "run", "-d", "--name", name, *env, IMAGE],
+        ["docker", "run", "-d", "--name", name, "--network", network, *env, IMAGE],
         check=False,
         capture_output=True,
         text=True,
@@ -244,7 +250,7 @@ def _forwarded_child_error(result: dict) -> bool:
 
 def _call_tool(port: int, case: dict, sub: str, *, jti: str) -> dict:
     tool = case["tool"]
-    identity = _identity_token(namespace=case["namespace"], sub=sub, tool=tool, jti=jti)
+    identity = make_token(tool=tool, sub=sub, audience=case["namespace"], jti=jti)
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -268,33 +274,6 @@ def _call_tool(port: int, case: dict, sub: str, *, jti: str) -> dict:
     with request.urlopen(req, timeout=120) as resp:
         payload = json.loads(resp.read().decode())
     return payload["result"]
-
-
-def _identity_token(*, namespace: str, sub: str, tool: str, jti: str) -> str:
-    now = int(time.time())
-    claims = {
-        "iss": "http://localhost:8080",
-        "aud": namespace,
-        "sub": sub,
-        "sub_type": "human",
-        "email": sub,
-        "roles": ["member"],
-        "rbac": "enforce",
-        "auth_method": "google",
-        "interactive": True,
-        "task_id": "t_provider",
-        "mcp_method": "tools/call",
-        "mcp_target": tool,
-        "iat": now,
-        "exp": now + 300,
-        "jti": jti,
-    }
-    return jwt.encode(
-        claims,
-        SECRET,
-        algorithm="HS256",
-        headers={"typ": "keystone-identity+jwt"},
-    )
 
 
 def _exec(
