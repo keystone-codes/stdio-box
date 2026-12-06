@@ -441,11 +441,11 @@ Accounts can live on the box volume or in a shared secrets service for the conto
 | Variable | Default | Meaning |
 |---|---|---|
 | `SECRETS_BACKEND` | `local-sqlite`, or `remote-http` when `SECRETS_BACKEND` is unset and `SECRETS_URL` is set | `local-sqlite` or `remote-http` |
-
-Setting `SECRETS_URL` together with `SECRETS_BACKEND=local-sqlite` is a configuration error (`config error: SECRETS_URL is set but SECRETS_BACKEND is local-sqlite`).
 | `SECRETS_URL` | — | Required for `remote-http`: `http://` or `https://` with a host, no `/v1` suffix. With Keystone: `http://<backend>:<port>/api/secrets` |
 | `SECRETS_TOKEN` | — | Required for `remote-http`: value starting with `sst_` (not a file path) |
 | `BOX_STORE_KEY` | — | Required only for `local-sqlite`; not read in `remote-http` |
+
+Setting `SECRETS_URL` together with `SECRETS_BACKEND=local-sqlite` is a configuration error (`config error: SECRETS_URL is set but SECRETS_BACKEND is local-sqlite`).
 
 **`local-sqlite`:** `secrets.sqlite3` on the data volume, encrypted with `BOX_STORE_KEY`.
 
