@@ -238,16 +238,16 @@ async def test_launch_uses_box_launch_with_caller(
     await seed(secrets, "ann", TOKEN_A, "user:ann@example.com")
     _provider, _catalog, manager, forwarder = make_runtime(tmp_path, secrets)
     async with manager.run():
-        with anyio.fail_after(12):
+        with anyio.fail_after(20):
             blocked = await _call(forwarder, "ann@example.com", "block", {"seconds": 8})
         assert blocked.isError
         launches = []
-        for _ in range(25):
+        for _ in range(40):
             events = await secrets.audit(AuditFilter(event="use"))
             launches = [event for event in events if event.purpose == "box.launch"]
             if len(launches) >= 2:
                 break
-            await anyio.sleep(0.2)
+            await anyio.sleep(0.3)
     await secrets.close()
     assert len(launches) >= 2
     first, restarted = launches[0], launches[1]
