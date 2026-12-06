@@ -28,7 +28,7 @@ FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8
 # updates its own dependency tree to fixed versions. 12.2.1 still vendors a
 # vulnerable undici (CVE-2026-109383/109869/87018, fixed in 6.29.1); swap in
 # the patched release until an npm release bundles it.
-RUN npm install -g npm@12.2.1 \
+RUN npm install -g npm@12.2.3 \
     && cd /tmp \
     && npm pack undici@6.29.1 \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
@@ -42,6 +42,7 @@ FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf22
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tini curl \
     && apt-get install -y --only-upgrade apt libssl3 openssl \
+        libpam-modules libpam-modules-bin libpam0g libpam-runtime libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 box \
     && useradd --uid 10001 --gid 10001 \

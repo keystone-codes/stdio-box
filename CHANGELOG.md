@@ -2,6 +2,10 @@
 
 ## [0.4.0] - Unreleased
 
+### Fixed
+
+- Box image: apt upgrades for `libpam`, `libzstd1`, and `zlib1g`; npm `12.2.3` (Trivy gate).
+
 ### Added
 
 - `SECRETS_BACKEND` (`local-sqlite` or `remote-http`), `SECRETS_URL`, and `SECRETS_TOKEN` to use a shared secrets service (`remote-http`). If `SECRETS_BACKEND` is unset and `SECRETS_URL` is set, the backend defaults to `remote-http`. `SECRETS_BACKEND=local-sqlite` with `SECRETS_URL` set is rejected.
