@@ -557,6 +557,32 @@ def test_pending_profile_disappears_with_link(tmp_path: Path) -> None:
         assert again["state"] == "awaiting_secrets"
 
 
+def test_rotate_pending_without_fields_keeps_public_fields(tmp_path: Path) -> None:
+    with _echo_client(tmp_path) as (client, store, _manager, _provider):
+        _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        rotated = _ok(
+            _call(
+                client,
+                "creds_profile_rotate",
+                {"profile": "echo/main", "replace_secrets": True},
+            )
+        )
+        assert store.get_profile("echo/main").public_fields == {"ECHO_URL": "https://echo.invalid"}
+        page = client.get("/creds/" + rotated["form_url"].rstrip("/").split("/")[-1])
+        assert page.status_code == 200
+        assert "https://echo.invalid" in page.text
+
+
 def test_bind_pending_profile_refused(tmp_path: Path) -> None:
     with _echo_client(tmp_path) as (client, _store, _manager, _provider):
         _ok(

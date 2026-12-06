@@ -720,7 +720,8 @@ async def _rotate(
     public.update(_public_values(provider, variant, parsed))
     secrets_needed = bool(_secret_names(provider, variant))
     if replace and secrets_needed:
-        if not parsed and arguments.get("fields") is None:
+        purpose = "create" if profile.state == "awaiting_secrets" else "rotate"
+        if purpose == "rotate" and not parsed and arguments.get("fields") is None:
             pending: dict[str, str] = {}
         else:
             pending = public
@@ -736,7 +737,6 @@ async def _rotate(
                     f"credsctl profile import {profile.id} --from-file -",
                 ),
             )
-        purpose = "create" if profile.state == "awaiting_secrets" else "rotate"
         return await _issue(
             deps,
             identity,
@@ -1924,11 +1924,16 @@ async def _apply_profile(
                 identity=identity,
                 assertion=assertion,
             )
+        if purpose == "create":
+            draft_public = dict(current.public_fields)
+            draft_public.update(wanted.public)
+        else:
+            draft_public = {} if public is None else public
         draft = _draft(
             current.id,
             purpose,
             variant.name,
-            {} if public is None else public,
+            draft_public,
             description,
             SYNC_MARK,
             bindings_for_profile(desired, current.id),

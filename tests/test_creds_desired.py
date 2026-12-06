@@ -456,6 +456,32 @@ bindings:
         assert upstream["seen"]
 
 
+def test_second_create_link_keeps_public_fields(tmp_path: Path, upstream) -> None:
+    revised = ACCOUNT_SET.replace(
+        "    ada@example.com: echo-http/ada\n",
+        "    ada@example.com: echo-http/ada\n    ann@example.com: echo-http/ada\n",
+    )
+    with _http_client(tmp_path) as (client, store, _manager, _provider):
+        _ok(_call(client, "creds_desired_set", {"text": ACCOUNT_SET}))
+        plan = _ok(_call(client, "creds_sync", {}))
+        _ok(_call(client, "creds_sync", {"confirm": plan["confirm"]}))
+        _ok(_call(client, "creds_desired_set", {"text": revised}))
+        again = _ok(_call(client, "creds_sync", {}))
+        assert again["profiles"][0]["action"] == "secrets_requested"
+        done = _ok(_call(client, "creds_sync", {"confirm": again["confirm"]}))
+        form_url = done["profiles"][0]["form_url"]
+        page = client.get("/creds/" + form_url.rstrip("/").split("/")[-1])
+        assert "https://ada.example" in page.text
+        _token, response = _submit_form(client, form_url, {"ECHO_TOKEN": "entered-token-value"})
+        assert response.status_code == 200, response.text
+        assert store.get_profile("echo-http/ada").public_fields == {
+            "ECHO_URL": "https://ada.example",
+            "ECHO_ORG": "acme",
+            "ECHO_LABEL": "ada",
+        }
+        assert upstream["seen"]
+
+
 def test_plan_code_changes_with_pending(tmp_path: Path) -> None:
     with _http_client(tmp_path) as (client, _store, _manager, _provider):
         _ok(_call(client, "creds_desired_set", {"text": LABEL_SET}))

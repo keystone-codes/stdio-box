@@ -190,13 +190,13 @@ class BoxForms:
             result.identity,
             datetime.now(timezone.utc),
         )
-        binding_note = await self._apply_bindings(draft, profile_id)
+        note_ru, note_en = await self._apply_bindings(draft, profile_id)
         await self._secrets.drop_link_index(profile_id)
         if self._manager is not None:
             self._manager.reset_failed(profile_id)
             self._manager.note_form_submitted("saved")
         await self._audit(token, profile_id, purpose, "saved", link.attempts)
-        return _saved(variant_title(variant), result.ok, result.identity, binding_note)
+        return _saved(variant_title(variant), result.ok, result.identity, note_ru, note_en)
 
     async def _shown(self, link: FormLink | None) -> dict[str, str]:
         if link is None:
@@ -221,7 +221,9 @@ class BoxForms:
         shown["_profile"] = profile_id
         return shown
 
-    async def _apply_bindings(self, draft: Mapping[str, object], profile_id: str) -> str:
+    async def _apply_bindings(
+        self, draft: Mapping[str, object], profile_id: str
+    ) -> tuple[str, str]:
         raw = draft.get("bindings")
         if not isinstance(raw, list):
             return ""
@@ -247,8 +249,8 @@ class BoxForms:
                 failed.append(subject)
                 await self._audit_binding(profile_id, subject)
         if not failed:
-            return ""
-        return " Some bindings were not saved."
+            return "", ""
+        return " Некоторые привязки не сохранились.", " Some bindings were not saved."
 
     async def _audit(
         self, token: str, profile_id: str, purpose: str, outcome: str, attempts: int
@@ -345,26 +347,25 @@ def _failure_notice(title: str, result: object) -> tuple[str, str]:
     )
 
 
-def _saved(title: str, ok: bool | None, identity: str | None, binding_note: str) -> Saved:
+def _saved(title: str, ok: bool | None, identity: str | None, note_ru: str, note_en: str) -> Saved:
     if ok is None:
         return Saved(
-            message_ru=f"Сохранено, но проверить у {title} не удалось.{binding_note}",
-            message_en=f"Saved, but {title} could not be reached to check them.{binding_note}",
+            message_ru=f"Сохранено, но проверить у {title} не удалось.{note_ru}",
+            message_en=f"Saved, but {title} could not be reached to check them.{note_en}",
         )
     if identity:
         return Saved(
             message_ru=(
                 f"Сохранено. {title} сообщает, что это учётка {identity}. "
-                f"Страницу можно закрыть.{binding_note}"
+                f"Страницу можно закрыть.{note_ru}"
             ),
             message_en=(
-                f"Saved. {title} says this account is {identity}. "
-                f"You can close this page.{binding_note}"
+                f"Saved. {title} says this account is {identity}. You can close this page.{note_en}"
             ),
         )
     return Saved(
-        message_ru=f"Сохранено. Страницу можно закрыть.{binding_note}",
-        message_en=f"Saved. You can close this page.{binding_note}",
+        message_ru=f"Сохранено. Страницу можно закрыть.{note_ru}",
+        message_en=f"Saved. You can close this page.{note_en}",
     )
 
 
