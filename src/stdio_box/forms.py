@@ -226,7 +226,7 @@ class BoxForms:
     ) -> tuple[str, str]:
         raw = draft.get("bindings")
         if not isinstance(raw, list):
-            return ""
+            return "", ""
         failed: list[str] = []
         for item in raw:
             if not isinstance(item, dict):
