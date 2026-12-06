@@ -548,7 +548,7 @@ What applying does to each profile in the set:
 | `unchanged` | nothing differs | Nothing. |
 | `skipped` | the provider rejected it, its variant differs from the box's, or the box has no public address for the form | Nothing for that profile; the reason is in `errors`. |
 
-`changed` lists the fields that differ. A variant cannot change through the set: give the profile a new id. Bindings and `prune` follow the same rules as `credsctl sync`: listed bindings replace what the subjects had, role positions follow the list, and only with `prune: true` are bindings that are not in the set removed and profiles marked `managed_by: credsctl sync` deleted. Without it, those bindings are listed under `bindings` with `action: kept`. Other profiles stay and are listed in `not_in_set` with `managed: false`.
+`changed` lists the fields that differ. A variant cannot change through the set: give the profile a new id. Bindings and `prune` follow the same rules as `credsctl sync`: listed bindings replace what the subjects had, role positions follow the list, and only with `prune: true` are bindings that are not in the set removed and profiles marked `managed_by: credsctl sync` deleted. Without it, those bindings are listed under `bindings` with `action: kept`. A binding to an account that is waiting for its form is `after_form`: it is not written yet, and it is not an error. It is applied when the form is saved. Other profiles stay and are listed in `not_in_set` with `managed: false`.
 
 A profile that is skipped does not stop the others. The result then has `partial: true` and `errors`, each with `id` (`check_failed`, `variant_changed`, `form_unavailable`, `profile_skipped`, `profile_in_use`, `profile_changed`, or `secret_unreadable`), `message`, and `profile` or `subject`.
 
@@ -631,7 +631,7 @@ There are three ways to put an account into the box:
 2. `credsctl profile import`, from a mode `0600` env file or from stdin.
 3. OAuth done by the person, in a later version. This version has no such flow.
 
-The form is not a login. A link that expires in 15 minutes and works once is enough: the person who opens it types the token, and the box checks that token with the provider before it stores anything. There is no other sign-in on the box.
+The form is the page from `keystone-secrets`. The language follows `Accept-Language` (Russian or English). The cookie is `__Host-box_form`. The security headers are the ones in the table below. The link lives for `BOX_FORM_TTL_SECONDS` (15 minutes unless you change it). The fifth rejection uses the link up. An account that is still waiting for its secrets exists only while that link is live; when the link expires, the account is gone and can be created again. Bindings named for that account in a profile set are written when the form is saved. `creds_bind` to that account is `profile_needs_reentry`, because there is nothing to bind to yet. The box checks the token with the provider before it stores anything. There is no other sign-in on the box.
 
 | Request | Response |
 |---|---|
@@ -736,7 +736,7 @@ Secret values are never in the file itself. A secret is `{file: <path>}`, a mode
 What `sync` does:
 
 1. It reads and checks the whole file first: unknown keys and fields, secret references, variants, lengths, subjects, and that every bound profile is either in the file or already in the box. Any problem exits 3 and nothing is written.
-2. A profile that is not in the box is created. A profile whose variant, non-secret fields, `description`, or secrets differ is rotated: a new secret version, the same bindings, and its running instance is stopped and starts again on the next call. Secrets are compared in memory with the stored ones; neither is printed. A profile that does not differ is left as it is.
+2. A profile that is not in the box is created. A profile whose variant, non-secret fields, `description`, or secrets differ is rotated: a new secret version, the same bindings, and its running instance is stopped and starts again on the next call. The comparison reads the stored secrets through the secret store (purpose `box.sync`) and compares them in memory; neither side is printed. A profile that does not differ is left as it is.
 3. Before it writes a profile, `sync` runs that variant's checks, as `profile import` does, unless `--no-check` is set. A profile the provider rejects is skipped: a new one is not created, an existing one keeps its current values, and a binding to a skipped new profile is not made. The rest of the file is still applied, and the run exits 6. A check that cannot reach the provider still writes (`check: unreachable`).
 4. When the file has `bindings`, each listed binding is set, replacing the profile it pointed at. Role bindings get positions in list order. Role bindings that are not in the file keep their order after the listed ones. A file without a `bindings` key does not touch bindings. A profile that is only in the box, for example one entered on the form, can be bound by its id without being listed under `profiles`.
 5. A profile `sync` writes is marked `managed_by: credsctl sync`.

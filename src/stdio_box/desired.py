@@ -17,9 +17,10 @@ from pathlib import Path
 
 import yaml
 
+from stdio_box._vendor.keystone_identity import KeystoneIdentity
 from stdio_box.provider import Provider, Variant
+from stdio_box.secrets import BoxSecrets, Profile, normalize_subject
 from stdio_box.store.errors import BindingNotFound, ProfileInUse, ProfileNotFound
-from stdio_box.store.repo import Profile, Store, normalize_subject
 
 SYNC_MARK = "credsctl sync"
 _PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
@@ -384,9 +385,24 @@ def _located(exc: DesiredError, where: str) -> DesiredError:
     )
 
 
-def sync_bindings(
-    provider: Provider,
-    store: Store,
+def bindings_for_profile(desired: DesiredSet, profile_id: str) -> list[dict]:
+    """Bindings the set names for one profile, with each role's place in the desired order."""
+    if desired.bindings is None:
+        return []
+    found: list[dict] = []
+    for subject, target in desired.bindings.users.items():
+        if target == profile_id:
+            found.append({"subject": subject, "position": None})
+    for index, (subject, target) in enumerate(desired.bindings.roles, start=1):
+        if target == profile_id:
+            found.append({"subject": subject, "position": index})
+    if desired.bindings.default == profile_id:
+        found.append({"subject": "default", "position": None})
+    return found
+
+
+async def sync_bindings(
+    secrets: BoxSecrets,
     wanted: WantedBindings,
     missing: set[str],
     rows: list[dict],
@@ -394,16 +410,20 @@ def sync_bindings(
     *,
     dry_run: bool,
     prune: bool,
-    actor: str,
     audit: Audit,
+    waiting: set[str] | None = None,
+    identity: KeystoneIdentity | None = None,
+    assertion: str | None = None,
 ) -> dict[str, str]:
     """Apply the file's bindings and return every binding as it stands afterwards.
 
     A binding to a profile in ``missing`` is skipped and reported in ``errors``.
-    A binding the file does not name is ``unbound`` with ``prune`` and ``kept``
-    without it, so the report shows it either way.
+    A binding to a profile in ``waiting`` is not written; the report says
+    ``after_form`` and it is not an error. A binding the file does not name is
+    ``unbound`` with ``prune`` and ``kept`` without it.
     """
-    found = store.bindings(provider.name)
+    held = set() if waiting is None else waiting
+    found = await secrets.bindings()
     final: dict[str, str] = {}
     kept: set[str] = set()
 
@@ -422,34 +442,47 @@ def sync_bindings(
         )
         return True
 
+    def after_form(subject: str, profile_id: str, position: int | None = None) -> bool:
+        if profile_id not in held:
+            return False
+        row: dict = {"subject": subject, "profile": profile_id, "action": "after_form"}
+        if position is not None:
+            row["position"] = position
+        rows.append(row)
+        return True
+
     users = {item.subject: item.profile_id for item in found.user}
     for subject, profile_id in wanted.users.items():
-        if unusable(subject, profile_id):
+        if unusable(subject, profile_id) or after_form(subject, profile_id):
             continue
         final[subject] = profile_id
         if users.get(subject) == profile_id:
             continue
         action = "rebound" if subject in users else "bound"
         if not dry_run:
-            store.bind(provider.name, subject, profile_id, actor, replace=True)
+            await secrets.bind(
+                subject, profile_id, replace=True, identity=identity, assertion=assertion
+            )
             audit(profile_id, {"action": action, "subject": subject})
         rows.append({"subject": subject, "profile": profile_id, "action": action})
     for subject, profile_id in users.items():
         if subject in wanted.users and subject not in kept:
             continue
         if prune and subject not in kept:
-            _sync_unbind(provider, store, subject, profile_id, rows, dry_run, audit)
+            await _sync_unbind(
+                secrets, subject, profile_id, rows, dry_run, audit, identity, assertion
+            )
         else:
             final[subject] = profile_id
             if subject not in wanted.users:
                 rows.append({"subject": subject, "profile": profile_id, "action": "kept"})
 
     before = [(item.subject, item.profile_id) for item in found.role]
-    ordered = [
-        (subject, profile_id)
-        for subject, profile_id in wanted.roles
-        if not unusable(subject, profile_id)
-    ]
+    ordered: list[tuple[str, str]] = []
+    for index, (subject, profile_id) in enumerate(wanted.roles, start=1):
+        if unusable(subject, profile_id) or after_form(subject, profile_id, index):
+            continue
+        ordered.append((subject, profile_id))
     listed = {subject for subject, _profile_id in ordered}
     ordered += [
         (subject, profile_id)
@@ -458,7 +491,7 @@ def sync_bindings(
     ]
     if ordered != before:
         if not dry_run:
-            store.set_roles(provider.name, ordered, actor)
+            await secrets.set_roles(ordered, identity=identity, assertion=assertion)
             audit(None, {"action": "roles", "order": [s for s, _p in ordered]})
         old = {
             subject: (index, profile_id) for index, (subject, profile_id) in enumerate(before, 1)
@@ -492,16 +525,27 @@ def sync_bindings(
 
     current_default = None if found.default is None else found.default.profile_id
     if wanted.default is not None and not unusable("default", wanted.default):
-        final["default"] = wanted.default
-        if current_default != wanted.default:
-            action = "bound" if current_default is None else "rebound"
-            if not dry_run:
-                store.bind(provider.name, "default", wanted.default, actor, replace=True)
-                audit(wanted.default, {"action": action, "subject": "default"})
-            rows.append({"subject": "default", "profile": wanted.default, "action": action})
+        if after_form("default", wanted.default):
+            pass
+        else:
+            final["default"] = wanted.default
+            if current_default != wanted.default:
+                action = "bound" if current_default is None else "rebound"
+                if not dry_run:
+                    await secrets.bind(
+                        "default",
+                        wanted.default,
+                        replace=True,
+                        identity=identity,
+                        assertion=assertion,
+                    )
+                    audit(wanted.default, {"action": action, "subject": "default"})
+                rows.append({"subject": "default", "profile": wanted.default, "action": action})
     elif current_default is not None:
         if prune and "default" not in kept:
-            _sync_unbind(provider, store, "default", current_default, rows, dry_run, audit)
+            await _sync_unbind(
+                secrets, "default", current_default, rows, dry_run, audit, identity, assertion
+            )
         else:
             final["default"] = current_default
             if wanted.default is None:
@@ -509,18 +553,19 @@ def sync_bindings(
     return final
 
 
-def _sync_unbind(
-    provider: Provider,
-    store: Store,
+async def _sync_unbind(
+    secrets: BoxSecrets,
     subject: str,
     profile_id: str,
     rows: list[dict],
     dry_run: bool,
     audit: Audit,
+    identity: KeystoneIdentity | None,
+    assertion: str | None,
 ) -> None:
     if not dry_run:
         try:
-            store.unbind(provider.name, subject)
+            await secrets.unbind(subject, identity=identity, assertion=assertion)
         except BindingNotFound:
             pass
         else:
@@ -528,16 +573,16 @@ def _sync_unbind(
     rows.append({"subject": subject, "profile": profile_id, "action": "unbound"})
 
 
-def current_bindings(provider: Provider, store: Store) -> dict[str, str]:
-    found = store.bindings(provider.name)
+async def current_bindings(secrets: BoxSecrets) -> dict[str, str]:
+    found = await secrets.bindings()
     final = {item.subject: item.profile_id for item in [*found.user, *found.role]}
     if found.default is not None:
         final["default"] = found.default.profile_id
     return final
 
 
-def not_in_set(
-    store: Store,
+async def not_in_set(
+    secrets: BoxSecrets,
     existing: dict[str, Profile],
     wanted: set[str],
     final: dict[str, str],
@@ -546,6 +591,8 @@ def not_in_set(
     dry_run: bool,
     prune: bool,
     audit: Audit,
+    identity: KeystoneIdentity | None = None,
+    assertion: str | None = None,
 ) -> list[dict]:
     """Profiles the set does not name. ``prune`` deletes only those sync wrote."""
     left: list[dict] = []
@@ -566,7 +613,7 @@ def not_in_set(
                 errors.append(failed)
             elif not dry_run:
                 try:
-                    store.delete_profile(profile_id)
+                    await secrets.delete_profile(profile_id, identity=identity, assertion=assertion)
                 except (ProfileInUse, ProfileNotFound):
                     entry["action"] = "delete_failed"
                     errors.append(failed)

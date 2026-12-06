@@ -9,6 +9,7 @@
 - The previous `box.sqlite3` is renamed, and accounts are entered again.
 - `credsctl store rekey` is removed. Change the key with `keystone-secrets rekey`.
 - `credsctl audit --secrets` lists the secret-store journal.
+- The one-time secret form is the page from `keystone-secrets` (Russian or English). An account that is waiting for secrets exists only while its link is live. `creds_bind` to that account is refused. `creds_sync` reports bindings to it as `after_form` and writes them when the form is saved.
 
 ## [0.3.3] - 2026-11-11
 

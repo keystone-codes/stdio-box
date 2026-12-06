@@ -444,7 +444,7 @@ def test_store_status_fields(box: Path, capsys: pytest.CaptureFixture[str]) -> N
     assert err == ""
     result = _json(out)["result"]
     assert result["key_state"] == "ok"
-    assert result["schema_version"] == 1
+    assert result["schema_version"] == 2
     assert isinstance(result["secrets_schema_version"], int)
     assert result["backend"] == "local-sqlite"
     assert result["profiles"] == 0
@@ -456,7 +456,7 @@ def test_sync_not_in_this_build(box: Path, capsys: pytest.CaptureFixture[str]) -
         ["sync", "--file", str(box / "missing.yaml"), "--json"],
         capsys,
     )
-    assert code == 5
+    assert code == 3
     error = _json(out)["error"]
-    assert error["id"] == "store_unavailable"
-    assert error["message"] == "credsctl sync arrives in the next build"
+    assert error["id"] == "invalid_argument"
+    assert error["message"] == "file not found"

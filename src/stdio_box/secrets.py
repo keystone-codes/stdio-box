@@ -16,6 +16,7 @@ from typing import Any
 
 import anyio
 from keystone_secrets.backends.local_sqlite import LocalSqliteStore, SchemaNewer
+from keystone_secrets.forms import FormLinkStore, link_id
 from keystone_secrets.protocol import (
     Actor,
     AuditFilter,
@@ -39,7 +40,7 @@ from keystone_secrets.protocol import (
 
 from stdio_box._vendor.keystone_identity import KeystoneIdentity
 from stdio_box.provider import Provider
-from stdio_box.store.boxdb import BoxDb, open_box_db, retention_days
+from stdio_box.store.boxdb import BoxDb, ProfileLink, open_box_db, retention_days
 from stdio_box.store.errors import (
     BindingExists,
     BindingNotFound,
@@ -49,11 +50,11 @@ from stdio_box.store.errors import (
     SecretUnreadable,
     StoreSchemaNewer,
 )
-from stdio_box.store.repo import normalize_subject
 
 SERVICE = "stdio-box"
 NO_SECRETS_FIELD = "_none"
 _PROFILE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+_ROLE_SUBJECT = re.compile(r"^role:[A-Za-z0-9_.-]{1,64}$")
 _SECRETS_DB = "secrets.sqlite3"
 
 
@@ -116,6 +117,13 @@ class Match:
     not_used: list[Binding]
 
 
+@dataclass(frozen=True)
+class IssuedLink:
+    token: str
+    link_id: str
+    expires_at: str
+
+
 class _OpenRequest:
     def __init__(
         self,
@@ -175,6 +183,7 @@ class BoxSecrets:
         self._clock = clock
         self.schema_newer = schema_newer
         self.key_state = "ok"
+        self.links: FormLinkStore | None = None
         self._namespace = profile_namespace(provider.name)
         self._caller = Caller(
             service=SERVICE,
@@ -213,6 +222,10 @@ class BoxSecrets:
             opened.key_state = report.key
         return opened
 
+    def attach_links(self, links: FormLinkStore) -> None:
+        """Remember the form-link store opened on this box's SQLite file."""
+        self.links = links
+
     async def close(self) -> None:
         if self._store is not None:
             await self._store.close()
@@ -233,21 +246,33 @@ class BoxSecrets:
         self.key_state = report.key
         return report
 
-    async def get_profile(self, profile_id: str) -> Profile | None:
+    async def get_profile(
+        self, profile_id: str, *, include_pending: bool = False
+    ) -> Profile | None:
         store = self._require_store()
         try:
             ref = profile_ref(self._provider.name, profile_id)
         except ValueError:
             return None
         meta = await store.meta(ref)
-        if meta is None:
+        if meta is not None:
+            return await self._to_profile(meta)
+        if not include_pending:
             return None
-        return await self._to_profile(meta)
+        return await self._pending_profile(profile_id)
 
-    async def list_profiles(self) -> list[Profile]:
+    async def list_profiles(self, *, include_pending: bool = False) -> list[Profile]:
         store = self._require_store()
         metas = await store.list(self._namespace, Scope.PLATFORM, "")
         profiles = [await self._to_profile(meta) for meta in metas]
+        if include_pending:
+            known = {item.id for item in profiles}
+            for link in await self._live_links():
+                if link.purpose != "create" or link.profile_id in known:
+                    continue
+                pending = _profile_from_link(self._provider.name, link)
+                if pending is not None:
+                    profiles.append(pending)
         profiles.sort(key=lambda item: item.id)
         return profiles
 
@@ -269,7 +294,9 @@ class BoxSecrets:
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
         existing = await store.meta(ref)
-        if create_only and existing is not None:
+        if create_only and (
+            existing is not None or await self._live_create(profile_id) is not None
+        ):
             raise ProfileExists(profile_id)
         created_by = by
         if existing is not None:
@@ -331,14 +358,21 @@ class BoxSecrets:
         del assertion
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
-        try:
-            await store.delete(ref, actor=self._actor(identity))
-        except SecretInUse as exc:
-            raise ProfileInUse(sorted(exc.subjects)) from exc
-        except SecretNotFound as exc:
-            raise ProfileNotFound(profile_id) from exc
-        if self.db is not None:
-            await anyio.to_thread.run_sync(self.db.delete_check, profile_id)
+        draft = await self._link_row(profile_id)
+        meta = await store.meta(ref)
+        if meta is None and draft is None:
+            raise ProfileNotFound(profile_id)
+        if meta is not None:
+            try:
+                await store.delete(ref, actor=self._actor(identity))
+            except SecretInUse as exc:
+                raise ProfileInUse(sorted(exc.subjects)) from exc
+            except SecretNotFound as exc:
+                raise ProfileNotFound(profile_id) from exc
+            if self.db is not None:
+                await anyio.to_thread.run_sync(self.db.delete_check, profile_id)
+        if draft is not None and self.db is not None:
+            await anyio.to_thread.run_sync(self.db.delete_profile_link, profile_id)
         await self._bump()
 
     async def set_check(
@@ -556,10 +590,70 @@ class BoxSecrets:
         removed = 0
         if self.db is not None:
             removed += await anyio.to_thread.run_sync(lambda: self.db.purge(moment))
+            removed += await anyio.to_thread.run_sync(lambda: self.db.purge_profile_links(moment))
+        if self.links is not None:
+            removed += await self.links.purge(moment)
         if self._store is not None:
             cutoff = moment - timedelta(days=retention_days())
             removed += await self._store.purge_audit(cutoff)
         return removed
+
+    async def issue_link(
+        self,
+        profile_id: str,
+        purpose: str,
+        *,
+        draft: dict,
+        by: str,
+        ttl: int,
+    ) -> IssuedLink:
+        """Issue one form link and index it. A new link on the same target replaces the old one."""
+        if purpose not in {"create", "rotate"}:
+            raise ValueError("purpose must be create or rotate")
+        if self.links is None or self.db is None:
+            raise StoreSchemaNewer(0, 0)
+        split_profile_id(profile_id, self._provider.name)
+        secret_names = _secret_names(self._provider, str(draft.get("variant") or ""))
+        token = await self.links.create(
+            f"profile:{profile_id}",
+            str(draft.get("variant") or ""),
+            issued_for=None,
+            context=draft,
+            ttl=ttl,
+            created_by=by,
+            secret_fields=secret_names,
+        )
+        now = self._clock()
+        created_at = _iso(now)
+        expires_at = _iso(now + timedelta(seconds=ttl))
+        digest = link_id(token)
+        database = self.db
+
+        def _write() -> None:
+            database.put_profile_link(
+                profile_id,
+                purpose,
+                digest,
+                expires_at,
+                by,
+                created_at,
+                draft,
+            )
+
+        await anyio.to_thread.run_sync(_write)
+        return IssuedLink(token=token, link_id=digest, expires_at=expires_at)
+
+    async def live_link_expiry(self, profile_id: str) -> str | None:
+        """Expiry of the live index row, or None when the draft is gone."""
+        link = await self._live_link(profile_id)
+        if link is None:
+            return None
+        return link.expires_at
+
+    async def drop_link_index(self, profile_id: str) -> None:
+        if self.db is None:
+            return
+        await anyio.to_thread.run_sync(self.db.delete_profile_link, profile_id)
 
     async def audit(self, audit_filter: AuditFilter) -> list:
         store = self._require_store()
@@ -584,6 +678,36 @@ class BoxSecrets:
         if self.db is None:
             return
         await anyio.to_thread.run_sync(self.db.bump_revision)
+
+    async def _pending_profile(self, profile_id: str) -> Profile | None:
+        link = await self._live_link(profile_id)
+        if link is None or link.purpose != "create":
+            return None
+        return _profile_from_link(self._provider.name, link)
+
+    async def _live_create(self, profile_id: str) -> ProfileLink | None:
+        link = await self._live_link(profile_id)
+        if link is None or link.purpose != "create":
+            return None
+        return link
+
+    async def _live_link(self, profile_id: str) -> ProfileLink | None:
+        link = await self._link_row(profile_id)
+        if link is None or link.expires_at <= _iso(self._clock()):
+            return None
+        return link
+
+    async def _live_links(self) -> list[ProfileLink]:
+        if self.db is None:
+            return []
+        rows = await anyio.to_thread.run_sync(self.db.list_profile_links)
+        now = _iso(self._clock())
+        return [row for row in rows if row.expires_at > now]
+
+    async def _link_row(self, profile_id: str) -> ProfileLink | None:
+        if self.db is None:
+            return None
+        return await anyio.to_thread.run_sync(self.db.get_profile_link, profile_id)
 
     async def _to_profile(self, meta: SecretMeta) -> Profile:
         header = _profile_header(meta.public)
@@ -711,6 +835,63 @@ def _public_document(
         },
         "fields": dict(fields),
     }
+
+
+def normalize_subject(subject: str) -> str:
+    """`user:` is lowercased. `role:` must match the role pattern. `default` is itself."""
+    if subject.lower().startswith("user:"):
+        rest = subject.split(":", 1)[1].lower()
+        if not rest or any(character.isspace() for character in rest):
+            raise ValueError("invalid subject")
+        return "user:" + rest
+    if subject == "default":
+        return subject
+    if _ROLE_SUBJECT.fullmatch(subject):
+        return subject
+    raise ValueError("invalid subject")
+
+
+def _profile_from_link(provider: str, link: ProfileLink) -> Profile | None:
+    draft = link.draft
+    profile_id = draft.get("profile")
+    if not isinstance(profile_id, str) or profile_id != link.profile_id:
+        profile_id = link.profile_id
+    try:
+        name = split_profile_id(profile_id, provider)
+    except ValueError:
+        return None
+    variant = draft.get("variant")
+    description = draft.get("description")
+    managed_by = draft.get("managed_by")
+    public = draft.get("public_fields")
+    if not isinstance(public, dict):
+        public = {}
+    return Profile(
+        id=profile_id,
+        provider=provider,
+        name=name,
+        variant=variant if isinstance(variant, str) else "",
+        description=description if isinstance(description, str) or description is None else None,
+        state="awaiting_secrets",
+        public_fields={key: value for key, value in public.items() if isinstance(value, str)},
+        version=0,
+        created_at=link.created_at,
+        created_by=link.created_by,
+        rotated_at=None,
+        rotated_by=None,
+        last_check_at=None,
+        last_check_ok=None,
+        last_check_identity=None,
+        managed_by=managed_by if isinstance(managed_by, str) else None,
+    )
+
+
+def _secret_names(provider: Provider, variant_name: str) -> tuple[str, ...]:
+    variant = next((item for item in provider.variants if item.name == variant_name), None)
+    if variant is None:
+        return ()
+    known = {field.name: field for field in provider.fields}
+    return tuple(name for name in variant.fields if known[name].secret)
 
 
 def _role_name(subject: str) -> str:

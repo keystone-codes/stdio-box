@@ -369,8 +369,8 @@ wheels = [
 
 [[package]]
 name = "keystone-secrets"
-version = "0.2.0"
-source = { git = "https://github.com/keystone-codes/keystone-secrets?rev=1601bc51c88a4c859da9993f4888467b1ae0c58c#1601bc51c88a4c859da9993f4888467b1ae0c58c" }
+version = "0.3.0"
+source = { git = "https://github.com/keystone-codes/keystone-secrets?rev=b2f0911baa28b63125b82ace7e44911ca3c121a1#b2f0911baa28b63125b82ace7e44911ca3c121a1" }
 dependencies = [
     { name = "anyio" },
     { name = "cryptography" },
@@ -919,7 +919,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=43" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "jsonschema", specifier = ">=4.23" },
-    { name = "keystone-secrets", extras = ["postgres"], git = "https://github.com/keystone-codes/keystone-secrets?rev=1601bc51c88a4c859da9993f4888467b1ae0c58c" },
+    { name = "keystone-secrets", extras = ["postgres"], git = "https://github.com/keystone-codes/keystone-secrets?rev=b2f0911baa28b63125b82ace7e44911ca3c121a1" },
     { name = "mcp", specifier = "==1.30.0" },
     { name = "packaging", specifier = ">=24" },
     { name = "pyjwt", specifier = ">=2.8" },

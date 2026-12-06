@@ -8,16 +8,18 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-import anyio
 import pytest
 import yaml
+from keystone_secrets.forms import form_csrf_key
 from starlette.testclient import TestClient
+from tests.support.accounts import Accounts
 from tests.support.facade import TEST_STORE_KEY, make_config, make_token, test_identity_keys
 from tests.support.routing import ECHO_DIR, ECHO_SERVER
 
 from stdio_box.catalog import build_catalog
 from stdio_box.cli import credsctl_main, main
 from stdio_box.creds_tools import TOOLS, CredsDeps
+from stdio_box.forms import BoxForms
 from stdio_box.forward import StoreForwarder, render_whoami
 from stdio_box.http_app import build_app
 from stdio_box.instances import InstanceManager
@@ -25,9 +27,6 @@ from stdio_box.provider import ToolRules, load_provider
 from stdio_box.resolver import resolve
 from stdio_box.snapshot import _differences, _without_taken_at, snapshot_main, snapshot_sha256
 from stdio_box.spawner import InlineSpawner, allowlist_for
-from stdio_box.store.repo import Store
-
-pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
 
 # Obviously fake values. None of them may appear in a result, a log line, or a table.
 USER_TOKEN = "FAKE-USER-TOKEN-7c1e-not-a-secret"
@@ -119,9 +118,9 @@ def test_profile_without_secrets_is_refused(tmp_path: Path) -> None:
         store.create_profile(
             "echo/empty", "echo", "token", {"ECHO_URL": "https://echo.invalid"}, None, "t"
         )
-        store.bind("echo", "user:ann@example.com", "echo/empty", "tester")
+        store.create_link("echo/empty", "create", 900, "t")
         refused = _error(_call(client, sub="ann@example.com"))
-        assert refused["code"] == "profile_needs_reentry"
+        assert refused["code"] == "no_credentials_profile"
         assert store.list_tool_snapshots() == []
 
 
@@ -264,14 +263,23 @@ def _assert_no_secret(tmp_path: Path, blob: str, secret: str) -> None:
     assert secret not in blob
     conn = sqlite3.connect(tmp_path / "data" / "box.sqlite3")
     try:
-        for table in ("tool_snapshots", "audit", "profiles", "meta", "status"):
+        for table in (
+            "tool_snapshots",
+            "audit",
+            "meta",
+            "status",
+            "desired_sets",
+            "profile_checks",
+            "profile_links",
+            "secret_form_links",
+        ):
             for row in conn.execute(f"SELECT * FROM {table}").fetchall():
                 assert secret not in json.dumps(row, default=str)
     finally:
         conn.close()
 
 
-def _seed(store: Store, name: str, token: str, *, variant: str = "token") -> str:
+def _seed(store: Accounts, name: str, token: str, *, variant: str = "token") -> str:
     profile_id = f"echo/{name}"
     store.create_profile(
         profile_id, "echo", variant, {"ECHO_URL": "https://echo.invalid"}, None, "tester"
@@ -290,17 +298,13 @@ def _client(tmp_path: Path, *, provider=None):
     snapshot = json.loads((ECHO_DIR / "tools.snapshot.json").read_text(encoding="utf-8"))
     catalog = build_catalog(snapshot, provider)
     names = frozenset(tool["name"] for tool in snapshot["tools"])
-    store = Store.open(
-        tmp_path / "data",
-        TEST_STORE_KEY,
-        field_names=[field.name for field in provider.fields],
-    )
     config = make_config(data_dir=str(tmp_path / "data"), allowed_hosts=("echo.example",))
+    store = Accounts.open(tmp_path / "data", config.store_key, provider)
     argv = [sys.executable, str(ECHO_SERVER)]
     slot_root = str(tmp_path / "slots")
     manager = InstanceManager(
         InlineSpawner(allowlist_for(argv[0]), slot_root=slot_root),
-        store,
+        store.secrets,
         provider,
         catalog,
         argv,
@@ -310,32 +314,42 @@ def _client(tmp_path: Path, *, provider=None):
         start_timeout_seconds=15,
         slot_root=slot_root,
     )
-    forwarder = StoreForwarder(store, provider, catalog, manager, call_timeout_seconds=30)
+    forwarder = StoreForwarder(store.secrets, provider, catalog, manager, call_timeout_seconds=30)
 
     async def whoami(identity):
-        def _resolve():
-            return render_whoami(provider, identity, resolve(store, provider, identity))
+        resolution = await resolve(store.secrets, provider, identity)
+        return render_whoami(provider, identity, resolution)
 
-        return await anyio.to_thread.run_sync(_resolve)
-
+    forms = None
+    if store.secrets.links is not None:
+        forms = BoxForms(
+            config=config,
+            provider=provider,
+            secrets=store.secrets,
+            manager=manager,
+            links=store.secrets.links,
+            csrf_key=form_csrf_key(config.store_key),
+        )
     app = build_app(
         config,
         provider,
         catalog,
         forwarder,
-        store,
+        store.secrets,
         whoami=whoami,
         background=manager.run,
         form_stats=manager,
-        creds=CredsDeps(config, store, manager, catalog),
+        creds=CredsDeps(config, store.secrets, manager, catalog, forms),
+        forms=forms,
         identity_keys=test_identity_keys(),
     )
-    try:
-        with TestClient(app, base_url="http://echo.example") as client:
+    with TestClient(app, base_url="http://echo.example") as client:
+        store.use_portal(client.portal)
+        try:
             yield client, store
             assert "ephemeral-check" not in manager._slots.values()
-    finally:
-        store.close()
+        finally:
+            store.close()
 
 
 def _call(client: TestClient, arguments: dict | None = None, **token) -> dict:

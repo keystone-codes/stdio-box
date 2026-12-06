@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import uvicorn
@@ -116,12 +117,7 @@ def serve_http(spawner: object | None = None, installed: InstalledServer | None 
         provider,
         catalog,
         UnavailableForwarder(),
-        creds=None,
-        open_secrets=lambda: BoxSecrets.open(
-            provider=provider,
-            data_dir=Path(config.data_dir),
-            store_key=config.store_key,
-        ),
+        open_secrets=lambda: _open_secrets(config, provider),
         wire=lambda secrets: _wire(
             config, provider, catalog, snapshot, secrets, spawner, installed
         ),
@@ -186,7 +182,42 @@ def _wire(
         resolution = await resolve(secrets, provider, identity)
         return render_whoami(provider, identity, resolution)
 
-    return forwarder, _whoami, manager.run
+    from keystone_secrets.forms import form_csrf_key
+
+    from stdio_box.creds_tools import CredsDeps
+    from stdio_box.forms import BoxForms
+
+    if secrets.links is None:
+        return forwarder, _whoami, manager.run
+    forms = BoxForms(
+        config=config,
+        provider=provider,
+        secrets=secrets,
+        manager=manager,
+        links=secrets.links,
+        csrf_key=form_csrf_key(config.store_key),
+    )
+    creds = CredsDeps(config, secrets, manager, catalog, forms)
+    return forwarder, _whoami, manager.run, creds, forms
+
+
+def _clock() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+async def _open_secrets(config: Config, provider: Provider) -> BoxSecrets:
+    """Open the secret store and the form-link table in the same box file."""
+    from keystone_secrets.forms import SqliteFormLinks
+
+    secrets = await BoxSecrets.open(
+        provider=provider,
+        data_dir=Path(config.data_dir),
+        store_key=config.store_key,
+        clock=_clock,
+    )
+    links = await SqliteFormLinks.open(Path(config.data_dir) / "box.sqlite3", clock=_clock)
+    secrets.attach_links(links)
+    return secrets
 
 
 def _child_argv(config: Config, installed: InstalledServer | None) -> list[str]:

@@ -23,7 +23,8 @@ from pathlib import Path
 from stdio_box.store import audit
 from stdio_box.store.db import DB_NAME, connect, enable_wal, secure_files
 from stdio_box.store.migrate import migrate
-from stdio_box.store.repo import TOOL_SNAPSHOTS_KEPT, DesiredVersion, ToolSnapshot
+
+TOOL_SNAPSHOTS_KEPT = 5
 
 logger = logging.getLogger("stdio_box.store")
 
@@ -37,6 +38,44 @@ class ProfileCheck:
     at: str
     ok: bool | None
     identity: str | None
+
+
+@dataclass(frozen=True)
+class ToolSnapshot:
+    """One stored ``tools/list`` snapshot. ``body`` is empty in listings."""
+
+    id: int
+    sha256: str
+    taken_at: str
+    profile: str
+    variant: str
+    subject: str
+    body: str
+
+
+@dataclass(frozen=True)
+class DesiredVersion:
+    """One stored version of the profile set. ``body`` is empty in listings."""
+
+    version: int
+    sha256: str
+    created_at: str
+    created_by: str
+    restored_from: int | None
+    body: str
+
+
+@dataclass(frozen=True)
+class ProfileLink:
+    """Index row for one live form link. ``draft`` is the link context."""
+
+    profile_id: str
+    purpose: str
+    link_id: str
+    expires_at: str
+    created_by: str
+    created_at: str
+    draft: dict
 
 
 def open_box_db(data_dir: Path | str, clock: Callable[[], datetime] | None = None) -> BoxDb:
@@ -337,6 +376,53 @@ class BoxDb:
         with self._transaction():
             self._conn.execute("DELETE FROM profile_checks WHERE profile_id = ?", (profile_id,))
 
+    def put_profile_link(
+        self,
+        profile_id: str,
+        purpose: str,
+        link_id: str,
+        expires_at: str,
+        created_by: str,
+        created_at: str,
+        draft: dict,
+    ) -> None:
+        encoded = json.dumps(draft, sort_keys=True, separators=(",", ":"))
+        with self._transaction():
+            self._conn.execute(
+                "INSERT INTO profile_links ("
+                "profile_id, purpose, link_id, expires_at, created_by, created_at, draft"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(profile_id) DO UPDATE SET "
+                "purpose = excluded.purpose, link_id = excluded.link_id, "
+                "expires_at = excluded.expires_at, created_by = excluded.created_by, "
+                "created_at = excluded.created_at, draft = excluded.draft",
+                (profile_id, purpose, link_id, expires_at, created_by, created_at, encoded),
+            )
+
+    def get_profile_link(self, profile_id: str) -> ProfileLink | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM profile_links WHERE profile_id = ?", (profile_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        return _link_from_row(row)
+
+    def list_profile_links(self) -> list[ProfileLink]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM profile_links ORDER BY profile_id").fetchall()
+        return [_link_from_row(row) for row in rows]
+
+    def delete_profile_link(self, profile_id: str) -> None:
+        with self._transaction():
+            self._conn.execute("DELETE FROM profile_links WHERE profile_id = ?", (profile_id,))
+
+    def purge_profile_links(self, now: datetime) -> int:
+        cutoff = _iso(now)
+        with self._transaction():
+            cursor = self._conn.execute("DELETE FROM profile_links WHERE expires_at < ?", (cutoff,))
+            return cursor.rowcount if cursor.rowcount is not None else 0
+
     def _ensure_local_key(self) -> None:
         row = self._conn.execute("SELECT value FROM meta WHERE key = 'local_key'").fetchone()
         if row is not None:
@@ -394,6 +480,21 @@ class BoxDb:
         finally:
             secure_files(self.path)
             self._lock.release()
+
+
+def _link_from_row(row: sqlite3.Row) -> ProfileLink:
+    loaded = json.loads(row["draft"])
+    if not isinstance(loaded, dict):
+        loaded = {}
+    return ProfileLink(
+        profile_id=row["profile_id"],
+        purpose=row["purpose"],
+        link_id=row["link_id"],
+        expires_at=row["expires_at"],
+        created_by=row["created_by"],
+        created_at=row["created_at"],
+        draft=loaded,
+    )
 
 
 def _desired_from_row(row: sqlite3.Row, *, with_body: bool) -> DesiredVersion:

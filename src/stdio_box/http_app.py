@@ -99,6 +99,8 @@ class _Runtime:
         self.schema_newer = schema_newer
         self.whoami = whoami
         self.background = background
+        self.creds: object | None = None
+        self.forms: object | None = None
 
 
 def build_app(
@@ -113,6 +115,7 @@ def build_app(
     background: Callable[[], AbstractAsyncContextManager[None]] | None = None,
     form_stats: object | None = None,
     creds: object | None = None,
+    forms: object | None = None,
     identity_keys: IdentityKeys | None = None,
     open_secrets: Callable[[], Awaitable[object]] | None = None,
     wire: Callable[[object], tuple] | None = None,
@@ -121,15 +124,17 @@ def build_app(
 
     ``open_secrets`` runs inside the request loop, before the instance manager.
     ``wire`` turns the opened store into the forwarder, ``creds_whoami``, and
-    the background task. ``creds`` stays ``None`` until account tools move.
+    the background task. A longer tuple also sets ``creds`` and ``forms``.
     ``form_stats`` is accepted so existing callers keep the same signature.
     """
     runtime = _Runtime(forwarder, store, schema_newer, whoami, background)
+    runtime.creds = creds
+    runtime.forms = forms
     replay_cache = ReplayCache()
     # Keys are not fetched here: the gateway may start after this process.
     if identity_keys is None:
         identity_keys = IdentityKeys(config.identity_jwks_url)
-    server = _build_server(config, provider, catalog, runtime, replay_cache, identity_keys, creds)
+    server = _build_server(config, provider, catalog, runtime, replay_cache, identity_keys)
     sessions = StreamableHTTPSessionManager(app=server, stateless=True, json_response=True)
 
     class _McpEndpoint:
@@ -150,10 +155,14 @@ def build_app(
                     runtime.store = opened
                     runtime.schema_newer = bool(getattr(opened, "schema_newer", False))
                     if wire is not None and not runtime.schema_newer:
-                        wired_forwarder, wired_whoami, wired_background = wire(opened)
-                        runtime.forwarder = wired_forwarder
-                        runtime.whoami = wired_whoami
-                        runtime.background = wired_background
+                        wired = wire(opened)
+                        runtime.forwarder = wired[0]
+                        runtime.whoami = wired[1]
+                        runtime.background = wired[2]
+                        if len(wired) > 3:
+                            runtime.creds = wired[3]
+                        if len(wired) > 4:
+                            runtime.forms = wired[4]
                 if opened is not None:
                     stack.push_async_callback(opened.close)
             if runtime.background is not None and not runtime.schema_newer:
@@ -169,6 +178,11 @@ def build_app(
                 methods=["GET", "POST", "DELETE"],
             ),
             Route("/healthz", endpoint=_healthz_route(runtime), methods=["GET"]),
+            Route(
+                "/creds/{token}",
+                endpoint=_creds_endpoint(runtime),
+                methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"],
+            ),
         ],
         lifespan=lifespan,
     )
@@ -183,7 +197,6 @@ def _build_server(
     runtime: _Runtime,
     replay_cache: ReplayCache,
     identity_keys: IdentityKeys,
-    creds: object | None,
 ) -> Server:
     server: Server = Server("stdio-box", version=__version__)
     if not hasattr(server, "list_tools"):
@@ -214,7 +227,7 @@ def _build_server(
                 provider,
                 identity,
                 arguments,
-                creds,
+                runtime.creds,
                 assertion=headers.get("x-keystone-identity"),
             )
         child = catalog.child_name(name)
@@ -236,6 +249,20 @@ def _headers_from_request(request: Any) -> dict[str, str]:
     if request is None:
         return {}
     return {key.lower(): value for key, value in request.headers.items()}
+
+
+def _creds_endpoint(runtime: _Runtime) -> Callable[[Request], Awaitable[object]]:
+    """``/creds/{token}`` reads the forms built during lifespan. No bearer check."""
+
+    async def endpoint(request: Request) -> object:
+        forms = runtime.forms
+        if forms is None or not hasattr(forms, "handle_request"):
+            from stdio_box.forms import _down_page
+
+            return _down_page(request.headers.get("accept-language"))
+        return await forms.handle_request(request)
+
+    return endpoint
 
 
 class _McpGate:

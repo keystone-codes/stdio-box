@@ -87,7 +87,7 @@ def test_call_routes_creds_and_snapshot_tools() -> None:
         created = _call(client, "creds_profile_create", make_token(tool="creds_profile_create"))
         assert created["isError"] is True
         assert json.loads(created["content"][0]["text"])["code"] == "not_available"
-        assert client.get("/creds/not-a-token").status_code == 404
+        assert client.get("/creds/not-a-token").status_code == 503
 
         who = _call(client, "who", make_token(tool="who"))
         assert who["isError"] is True

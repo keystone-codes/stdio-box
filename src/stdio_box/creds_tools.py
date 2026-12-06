@@ -33,12 +33,14 @@ from stdio_box.desired import (
     DesiredError,
     DesiredSet,
     WantedProfile,
+    bindings_for_profile,
     check_binding_targets,
     current_bindings,
     not_in_set,
     parse_desired,
     sync_bindings,
 )
+from stdio_box.forms import BoxForms
 from stdio_box.instances import InstanceManager, exhausted_refusal
 from stdio_box.provider import Provider, Variant
 from stdio_box.refusals import (
@@ -65,7 +67,15 @@ from stdio_box.refusals import (
 )
 from stdio_box.resolver import Resolution, no_credentials_refusal, reentry_refusal, resolve
 from stdio_box.runtime import get_install, get_isolation
+from stdio_box.secrets import (
+    NO_SECRETS_FIELD,
+    BoxPurpose,
+    BoxSecrets,
+    Profile,
+    normalize_subject,
+)
 from stdio_box.snapshot import build_snapshot, listed_tools, render_snapshot, snapshot_sha256
+from stdio_box.store.boxdb import BoxDb, DesiredVersion
 from stdio_box.store.errors import (
     BindingExists,
     BindingNotFound,
@@ -73,8 +83,8 @@ from stdio_box.store.errors import (
     ProfileInUse,
     ProfileNotFound,
     SecretUnreadable,
+    StoreSchemaNewer,
 )
-from stdio_box.store.repo import DesiredVersion, Profile, Store, normalize_subject
 from stdio_box.url_policy import UrlPolicy, check_url
 
 _LOG = logging.getLogger("stdio_box.creds")
@@ -108,12 +118,13 @@ _Handler = Callable[..., Awaitable[types.CallToolResult]]
 
 @dataclass(frozen=True)
 class CredsDeps:
-    """Store, config, and the running instance manager for one box."""
+    """Secrets, config, the running instance manager, and the form route."""
 
     config: Config
-    store: Store
+    secrets: BoxSecrets
     manager: InstanceManager
     catalog: Catalog
+    forms: BoxForms
 
 
 _EMPTY: dict[str, Any] = {"type": "object", "additionalProperties": False, "properties": {}}
@@ -417,14 +428,10 @@ async def _profiles(
             f"This box serves {provider.name}.",
         ).as_result()
 
-    def _load() -> list[tuple[Profile, list[str]]]:
-        rows = []
-        for profile in deps.store.list_profiles(provider.name):
-            subjects = [item.subject for item in deps.store.bindings_for(profile.id)]
-            rows.append((profile, subjects))
-        return rows
-
-    rows = await anyio.to_thread.run_sync(_load)
+    rows = []
+    for profile in await deps.secrets.list_profiles(include_pending=True):
+        subjects = [item.subject for item in await deps.secrets.bindings_for(profile.id)]
+        rows.append((profile, subjects))
     return _ok({"profiles": [_profile_view(deps, profile, subjects) for profile, subjects in rows]})
 
 
@@ -442,34 +449,31 @@ async def _bindings(
     if refused is not None:
         return refused.as_result()
 
-    def _load() -> dict[str, Any]:
-        found = deps.store.bindings(provider.name)
-        users = [
-            {
-                "subject": item.subject,
-                "profile": item.profile_id,
-                "state": _profile_state(deps.store, item.profile_id),
-            }
-            for item in found.user
-        ]
-        roles = [
-            {
-                "position": item.position,
-                "subject": item.subject,
-                "profile": item.profile_id,
-                "state": _profile_state(deps.store, item.profile_id),
-            }
-            for item in found.role
-        ]
-        default = None
-        if found.default is not None:
-            default = {
-                "profile": found.default.profile_id,
-                "state": _profile_state(deps.store, found.default.profile_id),
-            }
-        return {"user": users, "role": roles, "default": default}
-
-    return _ok(await anyio.to_thread.run_sync(_load))
+    found = await deps.secrets.bindings()
+    users = [
+        {
+            "subject": item.subject,
+            "profile": item.profile_id,
+            "state": await _profile_state(deps.secrets, item.profile_id),
+        }
+        for item in found.user
+    ]
+    roles = [
+        {
+            "position": item.position,
+            "subject": item.subject,
+            "profile": item.profile_id,
+            "state": await _profile_state(deps.secrets, item.profile_id),
+        }
+        for item in found.role
+    ]
+    default = None
+    if found.default is not None:
+        default = {
+            "profile": found.default.profile_id,
+            "state": await _profile_state(deps.secrets, found.default.profile_id),
+        }
+    return _ok({"user": users, "role": roles, "default": default})
 
 
 async def _create(
@@ -526,11 +530,95 @@ async def _create(
     if refused is not None:
         return await _fail(deps, identity, "creds_profile_create", profile_id, refused)
     public = _public_values(provider, variant, parsed)
-    try:
-        profile = await anyio.to_thread.run_sync(
-            lambda: deps.store.create_profile(
-                profile_id, provider.name, variant.name, public, description, identity.sub
+    assert profile_id is not None
+    existing = await deps.secrets.get_profile(profile_id, include_pending=True)
+    if existing is not None:
+        return await _fail(
+            deps,
+            identity,
+            "creds_profile_create",
+            profile_id,
+            Refusal(
+                PROFILE_EXISTS,
+                f"Profile {profile_id} already exists.",
+                "Choose another name, or rotate the existing profile.",
+            ),
+        )
+    secret_fields = _secret_names(provider, variant)
+    if secret_fields:
+        if _deferred(deps.config):
+            return await _fail(
+                deps,
+                identity,
+                "creds_profile_create",
+                profile_id,
+                Refusal(
+                    FORM_UNAVAILABLE,
+                    _FORM_UNAVAILABLE,
+                    f"credsctl profile import {profile_id} --from-file -",
+                ),
             )
+        return await _issue(
+            deps,
+            identity,
+            "creds_profile_create",
+            provider,
+            profile_id,
+            variant,
+            "create",
+            "awaiting_secrets",
+            _draft(
+                profile_id,
+                "create",
+                variant.name,
+                public,
+                description,
+                None,
+                [],
+            ),
+            assertion,
+        )
+    result = await run_checks(
+        provider,
+        variant,
+        public,
+        instances=deps.manager,
+        config=_url_policy(deps.config),
+    )
+    if result.ok is False:
+        try:
+            await deps.secrets.put_profile(
+                profile_id,
+                variant=variant.name,
+                public_fields=public,
+                secrets={NO_SECRETS_FIELD: "1"},
+                description=description,
+                managed_by=None,
+                by=identity.sub,
+                identity=identity,
+                assertion=assertion,
+                create_only=True,
+            )
+            await deps.secrets.set_check(
+                profile_id, False, result.identity, datetime.now(timezone.utc)
+            )
+        except ProfileExists:
+            pass
+        return await _fail(
+            deps, identity, "creds_profile_create", profile_id, _check_failed(result.detail)
+        )
+    try:
+        shown = await deps.secrets.put_profile(
+            profile_id,
+            variant=variant.name,
+            public_fields=public,
+            secrets={},
+            description=description,
+            managed_by=None,
+            by=identity.sub,
+            identity=identity,
+            assertion=assertion,
+            create_only=True,
         )
     except ProfileExists:
         return await _fail(
@@ -544,53 +632,10 @@ async def _create(
                 "Choose another name, or rotate the existing profile.",
             ),
         )
-    secrets = _secret_names(provider, variant)
-    if secrets:
-        if _deferred(deps.config):
-            return await _fail(
-                deps,
-                identity,
-                "creds_profile_create",
-                profile.id,
-                Refusal(
-                    FORM_UNAVAILABLE,
-                    _FORM_UNAVAILABLE,
-                    f"credsctl profile import {profile.id} --from-file -",
-                ),
-            )
-        return await _linked(
-            deps,
-            identity,
-            "creds_profile_create",
-            provider,
-            profile,
-            variant,
-            "create",
-            None,
-        )
-    result = await run_checks(
-        provider,
-        variant,
-        public,
-        instances=deps.manager,
-        config=_url_policy(deps.config),
-    )
-    if result.ok is False:
-        await anyio.to_thread.run_sync(
-            lambda: deps.store.set_check(
-                profile.id, False, result.identity, datetime.now(timezone.utc)
-            )
-        )
-        return await _fail(
-            deps, identity, "creds_profile_create", profile.id, _check_failed(result.detail)
-        )
-    await anyio.to_thread.run_sync(
-        lambda: _store_check(
-            deps.store, profile, {}, public, identity.sub, result.ok, result.identity
-        )
-    )
-    fresh = await anyio.to_thread.run_sync(lambda: deps.store.get_profile(profile.id))
-    shown = profile if fresh is None else fresh
+    await deps.secrets.set_check(profile_id, result.ok, result.identity, datetime.now(timezone.utc))
+    fresh = await deps.secrets.get_profile(profile_id)
+    if fresh is not None:
+        shown = fresh
     return await _succeed(
         deps,
         identity,
@@ -634,7 +679,7 @@ async def _rotate(
     parsed, refused = _parse_fields(provider, arguments.get("fields"))
     if refused is not None:
         return await _fail(deps, identity, "creds_profile_rotate", profile_id, refused)
-    profile = await anyio.to_thread.run_sync(lambda: deps.store.get_profile(profile_id))
+    profile = await deps.secrets.get_profile(profile_id, include_pending=True)
     if profile is None or profile.provider != provider.name:
         return await _fail(
             deps, identity, "creds_profile_rotate", profile_id, _missing_profile(profile_id)
@@ -675,8 +720,9 @@ async def _rotate(
     public.update(_public_values(provider, variant, parsed))
     secrets_needed = bool(_secret_names(provider, variant))
     if replace and secrets_needed:
-        if not parsed and arguments.get("fields") is None:
-            pending = None
+        purpose = "create" if profile.state == "awaiting_secrets" else "rotate"
+        if purpose == "rotate" and not parsed and arguments.get("fields") is None:
+            pending: dict[str, str] = {}
         else:
             pending = public
         if _deferred(deps.config):
@@ -691,15 +737,17 @@ async def _rotate(
                     f"credsctl profile import {profile.id} --from-file -",
                 ),
             )
-        return await _linked(
+        return await _issue(
             deps,
             identity,
             "creds_profile_rotate",
             provider,
-            profile,
+            profile.id,
             variant,
-            "rotate",
-            pending,
+            purpose,
+            profile.state,
+            _draft(profile.id, purpose, variant.name, pending, profile.description, None, []),
+            assertion,
         )
     if not parsed:
         return await _fail(
@@ -709,8 +757,14 @@ async def _rotate(
             profile_id,
             _invalid("Pass fields to change, or replace_secrets true to rotate secrets."),
         )
+    if profile.state == "awaiting_secrets":
+        return await _fail(
+            deps, identity, "creds_profile_rotate", profile.id, reentry_refusal(profile)
+        )
     try:
-        stored_secrets = await anyio.to_thread.run_sync(lambda: deps.store.read_secrets(profile.id))
+        stored_secrets = await deps.secrets.use_profile(
+            profile, BoxPurpose.ROTATE, identity, assertion=assertion
+        )
     except SecretUnreadable:
         return await _fail(
             deps, identity, "creds_profile_rotate", profile.id, reentry_refusal(profile)
@@ -723,21 +777,23 @@ async def _rotate(
         return await _fail(
             deps, identity, "creds_profile_rotate", profile.id, _check_failed(result.detail)
         )
-    await anyio.to_thread.run_sync(
-        lambda: _store_check(
-            deps.store,
-            profile,
-            stored_secrets,
-            public,
-            identity.sub,
-            result.ok,
-            result.identity,
-        )
+    shown = await deps.secrets.put_profile(
+        profile.id,
+        variant=profile.variant,
+        public_fields=public,
+        secrets=stored_secrets,
+        description=profile.description,
+        managed_by=profile.managed_by,
+        by=identity.sub,
+        identity=identity,
+        assertion=assertion,
     )
+    await deps.secrets.set_check(profile.id, result.ok, result.identity, datetime.now(timezone.utc))
     deps.manager.reset_failed(profile.id)
     await deps.manager.restart_profile(profile.id)
-    fresh = await anyio.to_thread.run_sync(lambda: deps.store.get_profile(profile.id))
-    shown = profile if fresh is None else fresh
+    fresh = await deps.secrets.get_profile(profile.id)
+    if fresh is not None:
+        shown = fresh
     return await _succeed(
         deps,
         identity,
@@ -766,7 +822,7 @@ async def _delete(
             deps, identity, "creds_profile_delete", None, _invalid("profile is required.")
         )
     try:
-        await anyio.to_thread.run_sync(lambda: deps.store.delete_profile(profile_id))
+        await deps.secrets.delete_profile(profile_id, identity=identity, assertion=assertion)
     except ProfileNotFound:
         return await _fail(
             deps, identity, "creds_profile_delete", profile_id, _missing_profile(profile_id)
@@ -852,16 +908,25 @@ async def _bind(
             )
     else:
         position = None
+    pending = await deps.secrets.get_profile(profile_id, include_pending=True)
+    if pending is not None and pending.state == "awaiting_secrets":
+        return await _fail(
+            deps,
+            identity,
+            "creds_bind",
+            profile_id,
+            reentry_refusal(pending),
+            subject=subject,
+            position=position,
+        )
     try:
-        result = await anyio.to_thread.run_sync(
-            lambda: deps.store.bind(
-                provider.name,
-                subject,
-                profile_id,
-                identity.sub,
-                replace=replace,
-                position=position,
-            )
+        result = await deps.secrets.bind(
+            subject,
+            profile_id,
+            replace=replace,
+            position=position,
+            identity=identity,
+            assertion=assertion,
         )
     except ProfileNotFound:
         return await _fail(
@@ -897,7 +962,7 @@ async def _bind(
             subject=subject,
             position=position,
         )
-    found = await anyio.to_thread.run_sync(lambda: deps.store.bindings(provider.name))
+    found = await deps.secrets.bindings()
     payload: dict[str, Any] = {
         "subject": subject,
         "profile": profile_id,
@@ -950,7 +1015,7 @@ async def _unbind(
             subject=raw_subject,
         )
     try:
-        removed = await anyio.to_thread.run_sync(lambda: deps.store.unbind(provider.name, subject))
+        removed = await deps.secrets.unbind(subject, identity=identity, assertion=assertion)
     except BindingNotFound as exc:
         return await _fail(
             deps,
@@ -976,7 +1041,7 @@ async def _unbind(
 
 async def _check(
     provider: Provider,
-    _identity: KeystoneIdentity,
+    identity: KeystoneIdentity,
     arguments: dict[str, Any],
     deps: CredsDeps | None = None,
     assertion: str | None = None,
@@ -990,7 +1055,7 @@ async def _check(
     profile_id = arguments.get("profile")
     if not isinstance(profile_id, str) or not profile_id:
         return _invalid("profile is required.").as_result()
-    profile = await anyio.to_thread.run_sync(lambda: deps.store.get_profile(profile_id))
+    profile = await deps.secrets.get_profile(profile_id, include_pending=True)
     if profile is None or profile.provider != provider.name:
         return _missing_profile(profile_id).as_result()
     if profile.state in {"needs_reentry", "awaiting_secrets"}:
@@ -999,23 +1064,23 @@ async def _check(
     if variant is None:
         return _invalid("The profile variant is not on this provider.").as_result()
     try:
-        secrets = await anyio.to_thread.run_sync(lambda: deps.store.read_secrets(profile.id))
+        secrets = await deps.secrets.use_profile(
+            profile, BoxPurpose.CHECK, identity, assertion=assertion
+        )
     except SecretUnreadable:
         return reentry_refusal(profile).as_result()
     values = {**profile.public_fields, **secrets}
     result = await run_checks(
         provider, variant, values, instances=deps.manager, config=_url_policy(deps.config)
     )
-    await anyio.to_thread.run_sync(
-        lambda: deps.store.set_check(
-            profile.id, result.ok, result.identity, datetime.now(timezone.utc)
-        )
-    )
+    await deps.secrets.set_check(profile.id, result.ok, result.identity, datetime.now(timezone.utc))
     instance: dict[str, Any] | None = None
     instance_ok = False
     if result.ok is True:
         try:
-            inst = await deps.manager.ensure_running(profile)
+            inst = await deps.manager.ensure_running(
+                profile, identity=identity, assertion=assertion
+            )
         except Exception:
             inst = deps.manager.current(profile.id)
             instance_ok = False
@@ -1077,7 +1142,7 @@ async def _snapshot_tools(
     refused = _only_keys(arguments, set())
     if refused is not None:
         return refused.as_result()
-    resolution = await anyio.to_thread.run_sync(lambda: resolve(deps.store, provider, identity))
+    resolution = await resolve(deps.secrets, provider, identity)
     profile = resolution.profile
     if resolution.refusal is not None or profile is None or resolution.binding is None:
         refusal = resolution.refusal or no_credentials_refusal(provider)
@@ -1087,7 +1152,9 @@ async def _snapshot_tools(
         refusal = _invalid("The profile variant is not on this provider.")
         return await _snapshot_audit(deps, identity, tool, resolution, refusal=refusal)
     try:
-        secrets = await anyio.to_thread.run_sync(lambda: deps.store.read_secrets(profile.id))
+        secrets = await deps.secrets.use_profile(
+            profile, BoxPurpose.SNAPSHOT, identity, assertion=assertion
+        )
     except SecretUnreadable:
         return await _snapshot_audit(
             deps, identity, tool, resolution, refusal=reentry_refusal(profile)
@@ -1110,8 +1177,13 @@ async def _snapshot_tools(
     body = render_snapshot(snapshot)
     digest = snapshot_sha256(snapshot)
     subject = resolution.binding.subject
+    database = deps.secrets.db
+    if database is None:
+        return await _snapshot_audit(
+            deps, identity, tool, resolution, refusal=_invalid("The store is not open.")
+        )
     snapshot_id = await anyio.to_thread.run_sync(
-        lambda: deps.store.put_tool_snapshot(
+        lambda: database.put_tool_snapshot(
             body,
             sha256=digest,
             taken_at=snapshot["taken_at"],
@@ -1185,8 +1257,12 @@ async def _snapshot_audit(
         binding = {"subject": resolution.binding.subject, "position": resolution.binding.position}
     detail: dict[str, Any] = {"binding": binding, "snapshot": snapshot_id}
 
+    database = deps.secrets.db
+
     def _write() -> None:
-        deps.store.record(
+        if database is None:
+            return
+        database.record(
             "call" if refusal is None else "refusal",
             sub=identity.sub,
             jti=identity.jti,
@@ -1230,9 +1306,11 @@ async def _desired_get(
                 deps, identity, tool, None, _invalid("version must be an integer of 1 or greater.")
             )
 
+    database = _database(deps)
+
     def _load() -> tuple[DesiredVersion | None, list[DesiredVersion]]:
-        found = deps.store.get_desired(provider.name, requested)
-        return found, deps.store.list_desired(provider.name, _DESIRED_LISTED)
+        found = database.get_desired(provider.name, requested)
+        return found, database.list_desired(provider.name, _DESIRED_LISTED)
 
     found, versions = await anyio.to_thread.run_sync(_load)
     if found is None and requested is not None:
@@ -1281,8 +1359,9 @@ async def _desired_set(
                 None,
                 _invalid("from_version must be an integer of 1 or greater."),
             )
+        database = _database(deps)
         older = await anyio.to_thread.run_sync(
-            lambda: deps.store.get_desired(provider.name, restored_from)
+            lambda: database.get_desired(provider.name, restored_from)
         )
         if older is None:
             return await _fail(
@@ -1310,23 +1389,22 @@ async def _desired_set(
     desired, refused = _read_desired(provider, deps, text)
     if refused is None:
         assert desired is not None
-        existing = await anyio.to_thread.run_sync(
-            lambda: {profile.id for profile in deps.store.list_profiles(provider.name)}
-        )
+        existing = {
+            profile.id for profile in await deps.secrets.list_profiles(include_pending=True)
+        }
         refused = _binding_targets(desired, existing)
     if refused is not None:
         return await _fail(deps, identity, tool, None, refused, extra=extra)
     assert desired is not None
-    latest = await anyio.to_thread.run_sync(lambda: deps.store.get_desired(provider.name))
+    database = _database(deps)
+    latest = await anyio.to_thread.run_sync(lambda: database.get_desired(provider.name))
     if latest is not None and latest.body == text:
         payload = {**_desired_view(latest), "unchanged": True, "next": _SYNC_NEXT}
         return await _succeed(
             deps, identity, tool, None, payload, extra={**extra, "version": latest.version}
         )
     stored = await anyio.to_thread.run_sync(
-        lambda: deps.store.put_desired(
-            provider.name, text, identity.sub, restored_from=restored_from
-        )
+        lambda: database.put_desired(provider.name, text, identity.sub, restored_from=restored_from)
     )
     payload = {
         **_desired_view(stored),
@@ -1368,7 +1446,8 @@ async def _sync(
     confirm = arguments.get("confirm")
     if confirm is not None and (not isinstance(confirm, str) or not confirm):
         return await _fail(deps, identity, tool, None, _invalid("confirm must be the plan's code."))
-    stored = await anyio.to_thread.run_sync(lambda: deps.store.get_desired(provider.name))
+    database = _database(deps)
+    stored = await anyio.to_thread.run_sync(lambda: database.get_desired(provider.name))
     if stored is None:
         return await _fail(deps, identity, tool, None, _desired_missing(None))
     extra: dict[str, Any] = {"version": stored.version, "prune": prune}
@@ -1376,9 +1455,7 @@ async def _sync(
     if refused is not None:
         return await _fail(deps, identity, tool, None, refused, extra=extra)
     assert desired is not None
-    plan = await anyio.to_thread.run_sync(
-        lambda: _plan(provider, deps.store, desired, stored.version, prune)
-    )
+    plan = await _plan(provider, deps, desired, stored.version, prune, assertion)
     if isinstance(plan, Refusal):
         return await _fail(deps, identity, tool, None, plan, extra=extra)
     if confirm is None:
@@ -1409,7 +1486,7 @@ async def _sync(
         payload["next"] = "Nothing to change."
         extra.update(changes=0, confirmed=True)
         return await _succeed(deps, identity, tool, None, payload, extra=extra)
-    done = await _apply_plan(provider, identity, deps, desired, plan, prune)
+    done = await _apply_plan(provider, identity, deps, desired, plan, prune, assertion)
     payload = done.view(applied=True)
     if any("form_url" in row for row in done.profiles):
         payload["next"] = (
@@ -1442,7 +1519,9 @@ class _Plan:
     @property
     def changes(self) -> int:
         count = sum(1 for row in self.profiles if row["action"] in _SYNC_CHANGES)
-        count += sum(1 for row in self.bindings if row["action"] not in {"skipped", "kept"})
+        count += sum(
+            1 for row in self.bindings if row["action"] not in {"skipped", "kept", "after_form"}
+        )
         count += sum(1 for row in self.left if row["action"] == "deleted")
         return count
 
@@ -1519,24 +1598,41 @@ def _binding_targets(desired: DesiredSet, existing: set[str]) -> Refusal | None:
     return None
 
 
-def _plan(
-    provider: Provider, store: Store, desired: DesiredSet, version: int, prune: bool
+async def _plan(
+    provider: Provider,
+    deps: CredsDeps,
+    desired: DesiredSet,
+    version: int,
+    prune: bool,
+    assertion: str | None,
 ) -> "_Plan | Refusal":
-    existing = {profile.id: profile for profile in store.list_profiles(provider.name)}
+    listed = await deps.secrets.list_profiles(include_pending=True)
+    existing = {profile.id: profile for profile in listed}
     refused = _binding_targets(desired, set(existing))
     if refused is not None:
         return refused
     errors: list[dict[str, Any]] = []
     rows = []
-    for profile_id, wanted in desired.profiles.items():
-        row = _plan_profile(provider, store, existing.get(profile_id), wanted)
+    for _profile_id, wanted in desired.profiles.items():
+        row = await _plan_profile(provider, deps, desired, existing.get(wanted.id), wanted)
         if "error" in row:
             errors.append(row.pop("error"))
         rows.append(row)
+    waiting = set() if _deferred(deps.config) else _waiting_ids(provider, desired, rows)
     binding_rows: list[dict[str, Any]] = []
-    final = _bindings_after(provider, store, desired, set(), binding_rows, errors, prune, True)
-    left = not_in_set(
-        store,
+    final = await _bindings_after(
+        deps,
+        desired,
+        set(),
+        binding_rows,
+        errors,
+        prune,
+        True,
+        assertion,
+        waiting=waiting,
+    )
+    left = await not_in_set(
+        deps.secrets,
         existing,
         set(desired.profiles),
         final,
@@ -1544,14 +1640,20 @@ def _plan(
         dry_run=True,
         prune=prune,
         audit=_no_audit,
+        assertion=assertion,
     )
     plan = _Plan(version, prune, rows, binding_rows, left, errors)
-    plan.code = store.sync_code(_box_state(provider, store, version, prune))[:_CODE_CHARS]
+    material = await _box_state(deps, version, prune)
+    plan.code = _database(deps).sync_code(material)[:_CODE_CHARS]
     return plan
 
 
-def _plan_profile(
-    provider: Provider, store: Store, current: Profile | None, wanted: WantedProfile
+async def _plan_profile(
+    provider: Provider,
+    deps: CredsDeps,
+    desired: DesiredSet,
+    current: Profile | None,
+    wanted: WantedProfile,
 ) -> dict[str, Any]:
     """What applying would do to one profile. Nothing is written here."""
     variant = wanted.variant
@@ -1582,10 +1684,15 @@ def _plan_profile(
     waiting = current.state in {"awaiting_secrets", "needs_reentry"} and bool(secret_fields)
     sensitive = _changed_sensitive(provider, variant, current, wanted.public)
     if waiting or (sensitive and secret_fields):
-        live = store.live_link_expiry(current.id)
+        live = await deps.secrets.live_link_expiry(current.id)
         if waiting and not changed and not described and live is not None:
-            row.update(action="awaiting_form", expires_at=live)
-            return row
+            stored = _database(deps).get_profile_link(current.id)
+            same_bindings = stored is not None and stored.draft.get(
+                "bindings"
+            ) == bindings_for_profile(desired, current.id)
+            if same_bindings:
+                row.update(action="awaiting_form", expires_at=live)
+                return row
         row.update(action="secrets_requested", secret_fields=secret_fields)
     elif changed or described:
         row["action"] = "updated"
@@ -1597,31 +1704,34 @@ def _plan_profile(
     return row
 
 
-def _bindings_after(
-    provider: Provider,
-    store: Store,
+async def _bindings_after(
+    deps: CredsDeps,
     desired: DesiredSet,
     missing: set[str],
     rows: list[dict[str, Any]],
     errors: list[dict[str, Any]],
     prune: bool,
     dry_run: bool,
-    actor: str = "",
+    assertion: str | None,
+    *,
     audit: Callable[[str | None, dict], None] | None = None,
+    identity: KeystoneIdentity | None = None,
+    waiting: set[str] | None = None,
 ) -> dict[str, str]:
     if desired.bindings is None:
-        return current_bindings(provider, store)
-    return sync_bindings(
-        provider,
-        store,
+        return await current_bindings(deps.secrets)
+    return await sync_bindings(
+        deps.secrets,
         desired.bindings,
         missing,
         rows,
         errors,
         dry_run=dry_run,
         prune=prune,
-        actor=actor,
         audit=audit or _no_audit,
+        waiting=waiting,
+        identity=identity,
+        assertion=assertion,
     )
 
 
@@ -1629,22 +1739,23 @@ def _no_audit(_profile_id: str | None, _detail: dict) -> None:
     return None
 
 
-def _box_state(provider: Provider, store: Store, version: int, prune: bool) -> bytes:
+async def _box_state(deps: CredsDeps, version: int, prune: bool) -> bytes:
     """Everything a plan depends on. Last-check times are left out."""
-    profiles = [
-        [
-            profile.id,
-            profile.variant,
-            profile.public_fields,
-            profile.description,
-            profile.managed_by,
-            profile.version,
-            profile.state,
-            store.live_link_expiry(profile.id),
-        ]
-        for profile in store.list_profiles(provider.name)
-    ]
-    found = store.bindings(provider.name)
+    profiles = []
+    for profile in await deps.secrets.list_profiles(include_pending=True):
+        profiles.append(
+            [
+                profile.id,
+                profile.variant,
+                profile.public_fields,
+                profile.description,
+                profile.managed_by,
+                profile.version,
+                profile.state,
+                await deps.secrets.live_link_expiry(profile.id),
+            ]
+        )
+    found = await deps.secrets.bindings()
     bindings = {
         "user": [[item.subject, item.profile_id] for item in found.user],
         "role": [[item.position, item.subject, item.profile_id] for item in found.role],
@@ -1661,11 +1772,12 @@ async def _apply_plan(
     desired: DesiredSet,
     plan: _Plan,
     prune: bool,
+    assertion: str | None,
 ) -> _Plan:
-    store = deps.store
+    database = _database(deps)
 
     def audit(profile_id: str | None, detail: dict) -> None:
-        store.record(
+        database.record(
             "admin",
             sub=identity.sub,
             jti=identity.jti,
@@ -1678,43 +1790,49 @@ async def _apply_plan(
     errors: list[dict[str, Any]] = []
     rows: list[dict[str, Any]] = []
     missing: set[str] = set()
+    waiting = set() if _deferred(deps.config) else _waiting_ids(provider, desired, plan.profiles)
     for planned in plan.profiles:
         wanted = desired.profiles[planned["profile"]]
-        row = await _apply_profile(provider, identity, deps, wanted, dict(planned), audit)
+        row = await _apply_profile(
+            provider, identity, deps, desired, wanted, dict(planned), audit, assertion
+        )
         if "error" in row:
             errors.append(row.pop("error"))
             if planned["action"] == "created":
                 missing.add(wanted.id)
+        if wanted.id in waiting and row.get("action") == "skipped":
+            waiting.discard(wanted.id)
         rows.append(row)
 
-    def _rest() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        existing = {profile.id: profile for profile in store.list_profiles(provider.name)}
-        binding_rows: list[dict[str, Any]] = []
-        final = _bindings_after(
-            provider,
-            store,
-            desired,
-            missing,
-            binding_rows,
-            errors,
-            prune,
-            False,
-            identity.sub,
-            audit,
-        )
-        left = not_in_set(
-            store,
-            existing,
-            set(desired.profiles),
-            final,
-            errors,
-            dry_run=False,
-            prune=prune,
-            audit=audit,
-        )
-        return binding_rows, left
-
-    binding_rows, left = await anyio.to_thread.run_sync(_rest)
+    existing = {
+        profile.id: profile for profile in await deps.secrets.list_profiles(include_pending=True)
+    }
+    binding_rows: list[dict[str, Any]] = []
+    final = await _bindings_after(
+        deps,
+        desired,
+        missing,
+        binding_rows,
+        errors,
+        prune,
+        False,
+        assertion,
+        audit=audit,
+        identity=identity,
+        waiting=waiting,
+    )
+    left = await not_in_set(
+        deps.secrets,
+        existing,
+        set(desired.profiles),
+        final,
+        errors,
+        dry_run=False,
+        prune=prune,
+        audit=audit,
+        identity=identity,
+        assertion=assertion,
+    )
     for row in left:
         if row["action"] == "deleted":
             await deps.manager.stop_profile(row["profile"])
@@ -1725,14 +1843,15 @@ async def _apply_profile(
     provider: Provider,
     identity: KeystoneIdentity,
     deps: CredsDeps,
+    desired: DesiredSet,
     wanted: WantedProfile,
     row: dict[str, Any],
     audit: Callable[[str | None, dict], None],
+    assertion: str | None,
 ) -> dict[str, Any]:
     action = row["action"]
     if action not in _SYNC_CHANGES:
         return row
-    store = deps.store
     variant = wanted.variant
     policy = _url_policy(deps.config)
     secret_fields = _secret_names(provider, variant)
@@ -1755,46 +1874,76 @@ async def _apply_profile(
         )
         if result.ok is False:
             return skipped("check_failed", _check_failed(result.detail).message)
-    if action == "created":
         try:
-            profile = await anyio.to_thread.run_sync(
-                lambda: store.create_profile(
-                    wanted.id,
-                    provider.name,
-                    variant.name,
-                    wanted.public,
-                    wanted.description,
-                    identity.sub,
-                    managed_by=SYNC_MARK,
-                )
+            await deps.secrets.put_profile(
+                wanted.id,
+                variant=variant.name,
+                public_fields=wanted.public,
+                secrets={},
+                description=wanted.description,
+                managed_by=SYNC_MARK,
+                by=identity.sub,
+                identity=identity,
+                assertion=assertion,
+                create_only=True,
             )
         except ProfileExists:
             return skipped("profile_changed", "the profile was created by someone else during sync")
-        if not secret_fields:
-            await anyio.to_thread.run_sync(
-                lambda: _store_check(
-                    store, profile, {}, wanted.public, identity.sub, result.ok, result.identity
-                )
-            )
-            row["check"] = _check_word(result.ok)
-            await anyio.to_thread.run_sync(lambda: audit(wanted.id, {"action": "created"}))
-            return row
-        return await _send_form(deps, identity, profile, "create", None, row, audit)
-    current = await anyio.to_thread.run_sync(lambda: store.get_profile(wanted.id))
+        await deps.secrets.set_check(
+            wanted.id,
+            result.ok,
+            result.identity,
+            datetime.now(timezone.utc),
+        )
+        row["check"] = _check_word(result.ok)
+        audit(wanted.id, {"action": "created"})
+        return row
+    if action == "created":
+        draft = _draft(
+            wanted.id,
+            "create",
+            variant.name,
+            wanted.public,
+            wanted.description,
+            SYNC_MARK,
+            bindings_for_profile(desired, wanted.id),
+        )
+        return await _send_form(deps, identity, wanted.id, "create", draft, row, audit)
+    current = await deps.secrets.get_profile(wanted.id, include_pending=True)
     if current is None:
         return skipped("profile_changed", "the profile was deleted by someone else during sync")
     public = None if wanted.public == current.public_fields else wanted.public
+    description = wanted.description if wanted.description is not None else current.description
     if action == "secrets_requested":
         purpose = "create" if current.version == 0 else "rotate"
-        await anyio.to_thread.run_sync(
-            lambda: store.set_profile_meta(
-                current.id, description=wanted.description, managed_by=SYNC_MARK
+        if current.state != "awaiting_secrets":
+            await deps.secrets.set_profile_meta(
+                current.id,
+                description=wanted.description,
+                managed_by=SYNC_MARK,
+                identity=identity,
+                assertion=assertion,
             )
+        if purpose == "create":
+            draft_public = dict(current.public_fields)
+            draft_public.update(wanted.public)
+        else:
+            draft_public = {} if public is None else public
+        draft = _draft(
+            current.id,
+            purpose,
+            variant.name,
+            draft_public,
+            description,
+            SYNC_MARK,
+            bindings_for_profile(desired, current.id),
         )
-        return await _send_form(deps, identity, current, purpose, public, row, audit)
+        return await _send_form(deps, identity, current.id, purpose, draft, row, audit)
     if public is not None:
         try:
-            stored = await anyio.to_thread.run_sync(lambda: store.read_secrets(current.id))
+            stored = await deps.secrets.use_profile(
+                current, BoxPurpose.ROTATE, identity, assertion=assertion
+            )
         except SecretUnreadable:
             return skipped("secret_unreadable", reentry_refusal(current).message)
         result = await run_checks(
@@ -1802,48 +1951,59 @@ async def _apply_profile(
         )
         if result.ok is False:
             return skipped("check_failed", _check_failed(result.detail).message)
-        await anyio.to_thread.run_sync(
-            lambda: _store_check(
-                store, current, stored, public, identity.sub, result.ok, result.identity
-            )
+        await deps.secrets.put_profile(
+            current.id,
+            variant=current.variant,
+            public_fields=public,
+            secrets=stored,
+            description=description,
+            managed_by=SYNC_MARK,
+            by=identity.sub,
+            identity=identity,
+            assertion=assertion,
+        )
+        await deps.secrets.set_check(
+            current.id,
+            result.ok,
+            result.identity,
+            datetime.now(timezone.utc),
         )
         row["check"] = _check_word(result.ok)
-    await anyio.to_thread.run_sync(
-        lambda: store.set_profile_meta(
-            current.id, description=wanted.description, managed_by=SYNC_MARK
-        )
-    )
-    if public is not None:
         deps.manager.reset_failed(current.id)
         await deps.manager.restart_profile(current.id)
-    await anyio.to_thread.run_sync(
-        lambda: audit(current.id, {"action": "updated", "changed": row.get("changed", [])})
-    )
+    else:
+        await deps.secrets.set_profile_meta(
+            current.id,
+            description=wanted.description,
+            managed_by=SYNC_MARK,
+            identity=identity,
+            assertion=assertion,
+        )
+    audit(current.id, {"action": "updated", "changed": row.get("changed", [])})
     return row
 
 
 async def _send_form(
     deps: CredsDeps,
     identity: KeystoneIdentity,
-    profile: Profile,
+    profile_id: str,
     purpose: str,
-    pending: dict[str, str] | None,
+    draft: dict[str, Any],
     row: dict[str, Any],
     audit: Callable[[str | None, dict], None],
 ) -> dict[str, Any]:
-    token = await anyio.to_thread.run_sync(
-        lambda: deps.store.create_link(
-            profile.id, purpose, deps.config.form_ttl_seconds, identity.sub, pending
-        )
+    issued = await deps.secrets.issue_link(
+        profile_id,
+        purpose,
+        draft=draft,
+        by=identity.sub,
+        ttl=deps.config.form_ttl_seconds,
     )
-    link = await anyio.to_thread.run_sync(lambda: deps.store.peek_link(token))
-    row["form_url"] = f"{deps.config.public_base_url.rstrip('/')}/creds/{token}"
-    row["expires_at"] = None if link is None else link.expires_at
-    await anyio.to_thread.run_sync(
-        lambda: audit(
-            profile.id,
-            {"action": row["action"], "purpose": purpose, "link": _link_digest(token)},
-        )
+    row["form_url"] = f"{deps.config.public_base_url.rstrip('/')}/creds/{issued.token}"
+    row["expires_at"] = issued.expires_at
+    audit(
+        profile_id,
+        {"action": row["action"], "purpose": purpose, "link": _link_digest(issued.token)},
     )
     return row
 
@@ -2106,8 +2266,8 @@ def _bind_message(text: str) -> str:
     return "The binding could not be saved."
 
 
-def _profile_state(store: Store, profile_id: str) -> str | None:
-    profile = store.get_profile(profile_id)
+async def _profile_state(secrets: BoxSecrets, profile_id: str) -> str | None:
+    profile = await secrets.get_profile(profile_id, include_pending=True)
     if profile is None:
         return None
     return profile.state
@@ -2138,6 +2298,7 @@ def _profile_view(deps: CredsDeps, profile: Profile, subjects: list[str]) -> dic
         "variant": profile.variant,
         "description": profile.description,
         "state": profile.state,
+        "version": profile.version,
         "public_fields": profile.public_fields,
         "created_at": profile.created_at,
         "created_by": profile.created_by,
@@ -2158,54 +2319,78 @@ def _listed_tools(names: tuple[str, ...], variant: Variant) -> int:
     )
 
 
-def _store_check(
-    store: Store,
-    profile: Profile,
-    secrets: dict[str, str],
-    public: dict[str, str],
-    by: str,
-    ok: bool | None,
-    identity: str | None,
-) -> None:
-    store.put_secrets(
-        profile.id,
-        secrets,
-        by,
-        version=profile.version + 1,
-        public_fields=public,
-    )
-    store.set_check(profile.id, ok, identity, datetime.now(timezone.utc))
+def _database(deps: CredsDeps) -> BoxDb:
+    database = deps.secrets.db
+    if database is None:
+        raise StoreSchemaNewer(0, 0)
+    return database
 
 
-async def _linked(
+def _draft(
+    profile_id: str,
+    purpose: str,
+    variant: str,
+    public_fields: dict[str, str],
+    description: str | None,
+    managed_by: str | None,
+    bindings: list[dict],
+) -> dict[str, Any]:
+    return {
+        "profile": profile_id,
+        "purpose": purpose,
+        "variant": variant,
+        "public_fields": dict(public_fields),
+        "description": description,
+        "managed_by": managed_by,
+        "bindings": bindings,
+    }
+
+
+def _waiting_ids(provider: Provider, desired: DesiredSet, rows: list[dict[str, Any]]) -> set[str]:
+    """Profiles a link will be issued for. Deferred boxes issue none."""
+    waiting: set[str] = set()
+    for row in rows:
+        action = row.get("action")
+        wanted = desired.profiles.get(row.get("profile"))
+        if wanted is None:
+            continue
+        secret_fields = _secret_names(provider, wanted.variant)
+        if action in {"secrets_requested", "awaiting_form"} or (
+            action == "created" and secret_fields
+        ):
+            waiting.add(wanted.id)
+    return waiting
+
+
+async def _issue(
     deps: CredsDeps,
     identity: KeystoneIdentity,
     tool: str,
     provider: Provider,
-    profile: Profile,
+    profile_id: str,
     variant: Variant,
     purpose: str,
-    pending: dict[str, str] | None,
+    state: str,
+    draft: dict[str, Any],
+    assertion: str | None,
 ) -> types.CallToolResult:
-    token = await anyio.to_thread.run_sync(
-        lambda: deps.store.create_link(
-            profile.id,
-            purpose,
-            deps.config.form_ttl_seconds,
-            identity.sub,
-            pending,
-        )
+    del assertion
+    issued = await deps.secrets.issue_link(
+        profile_id,
+        purpose,
+        draft=draft,
+        by=identity.sub,
+        ttl=deps.config.form_ttl_seconds,
     )
-    link = await anyio.to_thread.run_sync(lambda: deps.store.peek_link(token))
     payload = {
-        "profile": profile.id,
-        "state": profile.state,
-        "form_url": f"{deps.config.public_base_url.rstrip('/')}/creds/{token}",
-        "expires_at": None if link is None else link.expires_at,
+        "profile": profile_id,
+        "state": state,
+        "form_url": f"{deps.config.public_base_url.rstrip('/')}/creds/{issued.token}",
+        "expires_at": issued.expires_at,
         "secret_fields": _secret_names(provider, variant),
         "next": _NEXT,
     }
-    return await _succeed(deps, identity, tool, profile.id, payload, token=token)
+    return await _succeed(deps, identity, tool, profile_id, payload, token=issued.token)
 
 
 async def _fail(
@@ -2277,7 +2462,10 @@ async def _audit(
         detail.update(extra)
 
     def _write() -> None:
-        deps.store.record(
+        database = deps.secrets.db
+        if database is None:
+            return
+        database.record(
             "admin",
             sub=identity.sub,
             jti=identity.jti,

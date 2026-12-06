@@ -27,8 +27,6 @@ from stdio_box.catalog import build_catalog
 from stdio_box.cli import main
 from stdio_box.desired import SYNC_MARK
 
-pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
-
 LABEL_SET = """
 version: 1
 profiles:
@@ -281,8 +279,8 @@ def test_new_secret_gets_a_form(tmp_path: Path, upstream) -> None:
         profile = store.get_profile("echo-http/ada")
         assert profile.state == "awaiting_secrets"
         assert profile.managed_by == SYNC_MARK
-        # The binding is made now; the profile is used once the form is sent.
-        assert store.bindings("echo-http").user[0].profile_id == "echo-http/ada"
+        assert done["bindings"][0]["action"] == "after_form"
+        assert store.bindings("echo-http").user == []
         assert upstream["seen"] == []
 
         # While the link is open, a new plan leaves it alone.
@@ -294,6 +292,7 @@ def test_new_secret_gets_a_form(tmp_path: Path, upstream) -> None:
         assert response.status_code == 200, response.text
         assert upstream["seen"][0].headers["host"] == "ada.example"
         assert store.get_profile("echo-http/ada").state == "ready"
+        assert store.bindings("echo-http").user[0].profile_id == "echo-http/ada"
         assert _ok(_call(client, "creds_sync", {}))["profiles"][0]["action"] == "unchanged"
 
         for item in store.list_audit():
@@ -422,6 +421,88 @@ def test_form_unavailable_without_public_address(tmp_path: Path, upstream) -> No
         assert done["errors"][0]["id"] == "form_unavailable"
         assert "credsctl profile import echo-http/ada" in done["errors"][0]["message"]
         assert store.get_profile("echo-http/ada") is None
+
+
+def test_bindings_wait_for_the_form(tmp_path: Path, upstream) -> None:
+    text = """
+version: 1
+profiles:
+  echo-http/ada:
+    variant: account
+    fields:
+      ECHO_URL: https://ada.example
+      ECHO_ORG: acme
+      ECHO_LABEL: ada
+bindings:
+  users:
+    ann@example.com: echo-http/ada
+  roles:
+    - dev: echo-http/ada
+"""
+    with _http_client(tmp_path) as (client, store, _manager, _provider):
+        _ok(_call(client, "creds_desired_set", {"text": text}))
+        plan = _ok(_call(client, "creds_sync", {}))
+        assert {row["action"] for row in plan["bindings"]} == {"after_form"}
+        done = _ok(_call(client, "creds_sync", {"confirm": plan["confirm"]}))
+        assert store.bindings().user == []
+        assert store.bindings().role == []
+        _token, response = _submit_form(
+            client, done["profiles"][0]["form_url"], {"ECHO_TOKEN": "entered-token-value"}
+        )
+        assert response.status_code == 200, response.text
+        assert store.bindings().user[0].subject == "user:ann@example.com"
+        assert store.bindings().role[0].subject == "role:dev"
+        assert store.bindings().role[0].position == 1
+        assert upstream["seen"]
+
+
+def test_second_create_link_keeps_public_fields(tmp_path: Path, upstream) -> None:
+    revised = ACCOUNT_SET.replace(
+        "    ada@example.com: echo-http/ada\n",
+        "    ada@example.com: echo-http/ada\n    ann@example.com: echo-http/ada\n",
+    )
+    with _http_client(tmp_path) as (client, store, _manager, _provider):
+        _ok(_call(client, "creds_desired_set", {"text": ACCOUNT_SET}))
+        plan = _ok(_call(client, "creds_sync", {}))
+        _ok(_call(client, "creds_sync", {"confirm": plan["confirm"]}))
+        _ok(_call(client, "creds_desired_set", {"text": revised}))
+        again = _ok(_call(client, "creds_sync", {}))
+        assert again["profiles"][0]["action"] == "secrets_requested"
+        done = _ok(_call(client, "creds_sync", {"confirm": again["confirm"]}))
+        form_url = done["profiles"][0]["form_url"]
+        page = client.get("/creds/" + form_url.rstrip("/").split("/")[-1])
+        assert "https://ada.example" in page.text
+        _token, response = _submit_form(client, form_url, {"ECHO_TOKEN": "entered-token-value"})
+        assert response.status_code == 200, response.text
+        assert store.get_profile("echo-http/ada").public_fields == {
+            "ECHO_URL": "https://ada.example",
+            "ECHO_ORG": "acme",
+            "ECHO_LABEL": "ada",
+        }
+        assert upstream["seen"]
+
+
+def test_plan_code_changes_with_pending(tmp_path: Path) -> None:
+    with _http_client(tmp_path) as (client, _store, _manager, _provider):
+        _ok(_call(client, "creds_desired_set", {"text": LABEL_SET}))
+        first = _ok(_call(client, "creds_sync", {}))
+        _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "ada",
+                    "variant": "account",
+                    "fields": {
+                        "ECHO_URL": "https://ada.example",
+                        "ECHO_ORG": "acme",
+                        "ECHO_LABEL": "ada",
+                    },
+                },
+            )
+        )
+        second = _ok(_call(client, "creds_sync", {}))
+        assert second["confirm"] != first["confirm"]
 
 
 @contextmanager
