@@ -21,7 +21,7 @@ from tests.support.secrets_service import open_secrets_service
 from stdio_box.cli import credsctl_main
 from stdio_box.config import load_config
 from stdio_box.refusals import SECRETS_DENIED, SECRETS_UNAVAILABLE
-from stdio_box.secrets import BoxSecrets
+from stdio_box.secrets import BoxPurpose, BoxSecrets
 from stdio_box.store.errors import ProfileInUse
 from stdio_box.store.health import healthz_body
 
@@ -133,6 +133,66 @@ async def test_expired_assertion_is_refused_by_service(tmp_path: Path) -> None:
         with pytest.raises(InstanceError) as exc:
             await manager.ensure_running(profile, identity=identity, assertion=expired)
         assert exc.value.refusal.code == SECRETS_DENIED
+    await secrets.close()
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_creds_write_carries_person(tmp_path: Path) -> None:
+    service = await open_secrets_service(tmp_path / "svc")
+    secrets, _service = await _open_remote(tmp_path, service=service)
+    profile = await secrets.put_profile(
+        "echo/main",
+        variant="token",
+        public_fields=PUBLIC,
+        secrets={"ECHO_TOKEN": TOKEN},
+        description=None,
+        managed_by=None,
+        by="tester",
+        identity=None,
+    )
+    identity = person("ann@example.com")
+    assertion = make_token(tool="creds_profile_rotate", jti="rotate-1")
+    await secrets.use_profile(profile, BoxPurpose.ROTATE, identity, assertion=assertion)
+    await secrets.put_profile(
+        profile.id,
+        variant="token",
+        public_fields=PUBLIC,
+        secrets={"ECHO_TOKEN": "token-value-bbbb"},
+        description=None,
+        managed_by=None,
+        by=identity.sub,
+        identity=identity,
+        assertion=assertion,
+    )
+    events = await service.read_audit()
+    assert any(
+        row.event == "use" and row.purpose == "box.rotate" and row.person_verified for row in events
+    )
+    assert any(row.event == "put" and row.person_verified for row in events)
+    await secrets.close()
+    await service.close()
+
+
+@pytest.mark.asyncio
+async def test_form_save_without_person(tmp_path: Path) -> None:
+    service = await open_secrets_service(tmp_path / "svc")
+    secrets, _service = await _open_remote(tmp_path, service=service)
+    await secrets.put_profile(
+        "echo/main",
+        variant="token",
+        public_fields=PUBLIC,
+        secrets={"ECHO_TOKEN": TOKEN},
+        description=None,
+        managed_by=None,
+        by="form",
+        identity=None,
+        assertion=None,
+    )
+    events = await service.read_audit()
+    put_rows = [row for row in events if row.event == "put"]
+    assert put_rows
+    assert put_rows[-1].person_verified is False
     await secrets.close()
     await service.close()
 
