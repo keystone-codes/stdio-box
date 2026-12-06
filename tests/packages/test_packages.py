@@ -25,7 +25,7 @@ _IMAGE_REF = re.compile(
 )
 KEYSTONECTL = os.environ.get(
     "KEYSTONECTL_LINT",
-    "keystonectl @ git+https://github.com/keystone-codes/keystonectl@606d33a4b027b461f8fe4c855ec2a6ccb3ea66a7",
+    "keystonectl @ git+https://github.com/keystone-codes/keystonectl@e20b9eacb772b3bdb6bcf219ce5261ad49b4384d",
 )
 
 
