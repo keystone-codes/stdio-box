@@ -2,6 +2,12 @@
 
 ## [0.4.0] - Unreleased
 
+### Added
+
+- `SECRETS_BACKEND` (`local-sqlite` or `remote-http`), `SECRETS_URL`, and `SECRETS_TOKEN` to use a shared secrets service (`remote-http`). If `SECRETS_BACKEND` is unset and `SECRETS_URL` is set, the backend defaults to `remote-http`.
+- Tool refusals `secrets_unavailable` and `secrets_denied` when the credentials service is unreachable or rejects the box token or identity.
+- `/healthz` field `store: unreachable` (HTTP 200, `status: degraded`) when the secrets service is down in `remote-http` mode.
+
 ### Changed (breaking)
 
 - `X-Keystone-Identity` is verified only as ES256 against Keystone-MCP's JWKS. `BOX_IDENTITY_SECRET` is removed. New settings: `BOX_IDENTITY_JWKS_URL` and `BOX_IDENTITY_ISSUER`. The gateway registry entry for this box uses `auth.identity_alg: ES256`.

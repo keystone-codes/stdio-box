@@ -1,6 +1,6 @@
 [project]
 name = "stdio-box"
-version = "0.3.3"
+version = "0.4.0"
 description = "One container image that runs a third-party MCP stdio server behind Keystone."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -15,7 +15,7 @@ dependencies = [
     "jsonschema>=4.23",
     "httpx>=0.28",
     "packaging>=24",
-    "keystone-secrets[postgres]",
+    "keystone-secrets[remote]",
 ]
 
 [project.scripts]

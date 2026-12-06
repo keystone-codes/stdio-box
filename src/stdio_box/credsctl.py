@@ -21,6 +21,7 @@ from pathlib import Path
 import anyio
 
 from stdio_box.checks import run_checks, variant_title
+from stdio_box.config import parse_secrets_storage
 from stdio_box.desired import (
     SYNC_MARK,
     DesiredSet,
@@ -691,6 +692,8 @@ async def _store(args: list[str]) -> dict:
         provider = _load_provider()
         secrets = await _open_secrets(provider)
         try:
+            if secrets.store_state == "unreachable":
+                raise _Unavailable("the credentials service is not reachable")
             profiles = await secrets.list_profiles()
             report = await secrets.health()
             database = _database(secrets)
@@ -699,7 +702,7 @@ async def _store(args: list[str]) -> dict:
                 "key_state": secrets.key_state,
                 "schema_version": schema_version,
                 "secrets_schema_version": report.schema_version,
-                "backend": "local-sqlite",
+                "backend": report.backend,
                 "profiles": len(profiles),
                 "needs_reentry": sum(1 for profile in profiles if profile.state == "needs_reentry"),
             }
@@ -722,6 +725,11 @@ async def _audit_command(args: list[str]) -> dict:
     try:
         await secrets.purge()
         if flags["--secrets"]:
+            if secrets.remote:
+                raise _Usage(
+                    "this store's journal is read on the secrets service; "
+                    "use keystone-secrets audit or the host keystone"
+                )
             return {"events": await _secret_events(secrets, provider, flags, since)}
         database = _database(secrets)
         events = await anyio.to_thread.run_sync(
@@ -892,16 +900,17 @@ async def _open_secrets(provider: Provider | None = None) -> BoxSecrets:
     if provider is None:
         provider = _load_provider()
     data_dir = os.environ.get("BOX_DATA_DIR", "/data")
-    store_key = os.environ.get("BOX_STORE_KEY")
-    if not store_key:
-        raise _Usage("BOX_STORE_KEY is required")
-    if len(store_key.encode("utf-8")) < 32:
-        raise _Usage("BOX_STORE_KEY must be at least 32 bytes")
+    backend, store_key, secrets_url, secrets_token, errors = parse_secrets_storage(os.environ)
+    if errors:
+        raise _Usage(f"config error: {errors[0]} is required")
     try:
         opened = await BoxSecrets.open(
             provider=provider,
             data_dir=Path(data_dir),
             store_key=store_key,
+            secrets_backend=backend,
+            secrets_url=secrets_url,
+            secrets_token=secrets_token,
         )
     except OSError as exc:
         raise _Unavailable("the store could not be opened") from exc

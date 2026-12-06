@@ -12,9 +12,14 @@ from stdio_box._vendor.keystone_identity import KeystoneIdentity
 from stdio_box.catalog import Catalog, CatalogError
 from stdio_box.instances import InstanceError, InstanceManager
 from stdio_box.provider import Provider, Variant
-from stdio_box.refusals import TOOL_NOT_IN_PROFILE, Refusal
+from stdio_box.refusals import (
+    TOOL_NOT_IN_PROFILE,
+    Refusal,
+    secrets_denied_refusal,
+    secrets_unavailable_refusal,
+)
 from stdio_box.resolver import Resolution, resolve
-from stdio_box.secrets import BoxSecrets
+from stdio_box.secrets import BoxSecrets, SecretsServiceDenied, SecretsServiceUnavailable
 
 _LOG = logging.getLogger("stdio_box.forward")
 
@@ -47,7 +52,12 @@ class StoreForwarder:
         identity_token: str | None = None,
     ) -> types.CallToolResult:
         started = time.monotonic()
-        resolution = await resolve(self._secrets, self._provider, identity)
+        try:
+            resolution = await resolve(self._secrets, self._provider, identity)
+        except SecretsServiceUnavailable:
+            return secrets_unavailable_refusal().as_result()
+        except SecretsServiceDenied as exc:
+            return secrets_denied_refusal(exc.code).as_result()
         if resolution.refusal is not None or resolution.profile is None:
             refusal = resolution.refusal
             if refusal is None:

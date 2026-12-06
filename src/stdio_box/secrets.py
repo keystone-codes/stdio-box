@@ -15,7 +15,10 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx
+from keystone_secrets import factory
 from keystone_secrets.backends.local_sqlite import LocalSqliteStore, SchemaNewer
+from keystone_secrets.backends.remote_http import RemoteHttpStore
 from keystone_secrets.forms import FormLinkStore, link_id
 from keystone_secrets.protocol import (
     Actor,
@@ -23,12 +26,14 @@ from keystone_secrets.protocol import (
     Caller,
     Health,
     Permission,
+    PermissionDenied,
     Scope,
     SecretInUse,
     SecretMeta,
     SecretNotFound,
     SecretRef,
     SecretStore,
+    StoreUnavailable,
     Subject,
 )
 from keystone_secrets.protocol import (
@@ -124,29 +129,66 @@ class IssuedLink:
     expires_at: str
 
 
-class _OpenRequest:
-    def __init__(
-        self,
-        data_dir: Path,
-        store_key: str,
-        clock: Callable[[], datetime] | None,
-    ) -> None:
-        self.data_dir = data_dir
-        self.store_key = store_key
-        self.clock = clock
+class SecretsServiceUnavailable(Exception):
+    """The remote credentials service could not be reached."""
+
+
+class SecretsServiceDenied(Exception):
+    def __init__(self, code: str | None) -> None:
+        self.code = code
+        super().__init__(code or "permission")
+
+
+@dataclass(frozen=True)
+class _StoreOpen:
+    data_dir: Path
+    secrets_backend: str
+    store_key: str | None
+    secrets_url: str | None
+    secrets_token: str | None
+    transport: httpx.AsyncBaseTransport | None = None
+    clock: Callable[[], datetime] | None = None
 
 
 async def open_secret_store(config_like: Any) -> SecretStore:
-    """Open the secret store. This build always uses local SQLite."""
-    data_dir = Path(config_like.data_dir)
-    clock = getattr(config_like, "clock", None)
-    kwargs: dict[str, Any] = {
-        "master_key": config_like.store_key,
-        "path": data_dir / _SECRETS_DB,
-    }
-    if clock is not None:
-        kwargs["clock"] = clock
-    return await LocalSqliteStore.open(**kwargs)
+    """Open the secret store for this box."""
+    if isinstance(config_like, _StoreOpen):
+        opened = config_like
+    else:
+        opened = _StoreOpen(
+            data_dir=Path(config_like.data_dir),
+            secrets_backend=getattr(config_like, "secrets_backend", "local-sqlite"),
+            store_key=getattr(config_like, "store_key", None),
+            secrets_url=getattr(config_like, "secrets_url", None),
+            secrets_token=getattr(config_like, "secrets_token", None),
+            transport=getattr(config_like, "transport", None),
+            clock=getattr(config_like, "clock", None),
+        )
+    if opened.secrets_backend == "local-sqlite":
+        sqlite_path = opened.data_dir / _SECRETS_DB
+        kwargs: dict[str, Any] = {
+            "master_key": opened.store_key or "",
+            "path": sqlite_path,
+        }
+        if opened.clock is not None:
+            kwargs["clock"] = opened.clock
+            return await LocalSqliteStore.open(**kwargs)
+        return await factory.open_store(
+            "local-sqlite",
+            master_key=opened.store_key or "",
+            sqlite_path=str(sqlite_path),
+        )
+    if opened.transport is not None:
+        return RemoteHttpStore(
+            opened.secrets_url or "",
+            opened.secrets_token or "",
+            transport=opened.transport,
+        )
+    return await factory.open_store(
+        "remote-http",
+        url=opened.secrets_url,
+        token=opened.secrets_token,
+    )
 
 
 def profile_namespace(provider: str) -> str:
@@ -183,6 +225,8 @@ class BoxSecrets:
         self._clock = clock
         self.schema_newer = schema_newer
         self.key_state = "ok"
+        self.store_state = "ok"
+        self.remote = False
         self.links: FormLinkStore | None = None
         self._namespace = profile_namespace(provider.name)
         self._caller = Caller(
@@ -196,7 +240,11 @@ class BoxSecrets:
         *,
         provider: Provider,
         data_dir: Path | str,
-        store_key: str,
+        store_key: str | None = None,
+        secrets_backend: str = "local-sqlite",
+        secrets_url: str | None = None,
+        secrets_token: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> BoxSecrets:
         tick = clock or (lambda: datetime.now(timezone.utc))
@@ -212,14 +260,30 @@ class BoxSecrets:
             database.field_names = {field.name for field in provider.fields}
         if not schema_newer:
             try:
-                store = await open_secret_store(_OpenRequest(directory, store_key, tick))
+                store = await open_secret_store(
+                    _StoreOpen(
+                        data_dir=directory,
+                        secrets_backend=secrets_backend,
+                        store_key=store_key,
+                        secrets_url=secrets_url,
+                        secrets_token=secrets_token,
+                        transport=transport,
+                        clock=tick,
+                    )
+                )
             except SchemaNewer:
                 schema_newer = True
                 store = None
         opened = cls(provider, database, store, tick, schema_newer=schema_newer)
+        opened.remote = secrets_backend == "remote-http"
         if store is not None:
-            report = await store.health()
-            opened.key_state = report.key
+            try:
+                report = await store.health()
+            except StoreUnavailable:
+                opened.store_state = "unreachable"
+            else:
+                opened.key_state = report.key
+                opened.store_state = "ok"
         return opened
 
     def attach_links(self, links: FormLinkStore) -> None:
@@ -242,8 +306,18 @@ class BoxSecrets:
                 backend="local-sqlite",
                 schema_version=0,
             )
-        report = await self._store.health()
+        try:
+            report = await self._store.health()
+        except StoreUnavailable:
+            self.store_state = "unreachable"
+            return Health(
+                status="unavailable",
+                key=self.key_state,
+                backend="remote-http" if self.remote else "local-sqlite",
+                schema_version=0,
+            )
         self.key_state = report.key
+        self.store_state = "ok"
         return report
 
     async def get_profile(
@@ -254,7 +328,7 @@ class BoxSecrets:
             ref = profile_ref(self._provider.name, profile_id)
         except ValueError:
             return None
-        meta = await store.meta(ref)
+        meta = await self._translate(store.meta(ref))
         if meta is not None:
             return await self._to_profile(meta)
         if not include_pending:
@@ -263,7 +337,7 @@ class BoxSecrets:
 
     async def list_profiles(self, *, include_pending: bool = False) -> list[Profile]:
         store = self._require_store()
-        metas = await store.list(self._namespace, Scope.PLATFORM, "")
+        metas = await self._translate(store.list(self._namespace, Scope.PLATFORM, ""))
         profiles = [await self._to_profile(meta) for meta in metas]
         if include_pending:
             known = {item.id for item in profiles}
@@ -290,10 +364,9 @@ class BoxSecrets:
         assertion: str | None = None,
         create_only: bool = False,
     ) -> Profile:
-        del assertion
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
-        existing = await store.meta(ref)
+        existing = await self._translate(store.meta(ref))
         if create_only and (
             existing is not None or await self._live_create(profile_id) is not None
         ):
@@ -318,7 +391,15 @@ class BoxSecrets:
             rotated_at=now,
             fields=public_fields,
         )
-        meta = await store.put(ref, fields, actor=self._actor(identity), public=public)
+        meta = await self._translate(
+            store.put(
+                ref,
+                fields,
+                actor=self._actor(identity),
+                public=public,
+                **self._identity_kw(assertion),
+            )
+        )
         await self._bump()
         return await self._to_profile(meta)
 
@@ -331,12 +412,11 @@ class BoxSecrets:
         identity: KeystoneIdentity | None = None,
         assertion: str | None = None,
     ) -> None:
-        del assertion
         if description is None and managed_by is None:
             return
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
-        existing = await store.meta(ref)
+        existing = await self._translate(store.meta(ref))
         if existing is None:
             raise ProfileNotFound(profile_id)
         public = _copy_public(existing.public)
@@ -345,7 +425,14 @@ class BoxSecrets:
             header["description"] = description
         if managed_by is not None:
             header["managed_by"] = managed_by
-        await store.update_public(ref, public, actor=self._actor(identity))
+        await self._translate(
+            store.update_public(
+                ref,
+                public,
+                actor=self._actor(identity),
+                **self._identity_kw(assertion),
+            )
+        )
         await self._bump()
 
     async def delete_profile(
@@ -355,18 +442,27 @@ class BoxSecrets:
         identity: KeystoneIdentity | None = None,
         assertion: str | None = None,
     ) -> None:
-        del assertion
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
         draft = await self._link_row(profile_id)
-        meta = await store.meta(ref)
+        meta = await self._translate(store.meta(ref))
         if meta is None and draft is None:
             raise ProfileNotFound(profile_id)
         if meta is not None:
             try:
-                await store.delete(ref, actor=self._actor(identity))
+                await self._translate(
+                    store.delete(
+                        ref,
+                        actor=self._actor(identity),
+                        **self._identity_kw(assertion),
+                    )
+                )
             except SecretInUse as exc:
-                raise ProfileInUse(sorted(exc.subjects)) from exc
+                subjects = sorted(exc.subjects)
+                if self.remote and not subjects:
+                    bindings = await self.bindings_for(profile_id)
+                    subjects = sorted(item.subject for item in bindings)
+                raise ProfileInUse(subjects) from exc
             except SecretNotFound as exc:
                 raise ProfileNotFound(profile_id) from exc
             if self.db is not None:
@@ -384,7 +480,7 @@ class BoxSecrets:
     ) -> None:
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile_id)
-        meta = await store.meta(ref)
+        meta = await self._translate(store.meta(ref))
         if meta is None:
             raise ProfileNotFound(profile_id)
         if self.db is None:
@@ -405,17 +501,19 @@ class BoxSecrets:
         assertion: str | None = None,
     ) -> dict[str, str]:
         """Read one profile. This is the only ``store.use`` call in the process."""
-        del assertion
         store = self._require_store()
         ref = profile_ref(self._provider.name, profile.id)
         on_behalf = None if identity is None else identity.sub
         try:
-            values = await store.use(
-                ref,
-                purpose=purpose.value,
-                caller=self._caller,
-                on_behalf_of=on_behalf,
-                on_behalf_verified=identity is not None,
+            values = await self._translate(
+                store.use(
+                    ref,
+                    purpose=purpose.value,
+                    caller=self._caller,
+                    on_behalf_of=on_behalf,
+                    on_behalf_verified=self._person_verified(identity),
+                    **self._identity_kw(assertion),
+                )
             )
         except LibrarySecretUnreadable as exc:
             raise SecretUnreadable from exc
@@ -433,7 +531,6 @@ class BoxSecrets:
         identity: KeystoneIdentity | None = None,
         assertion: str | None = None,
     ) -> BindResult:
-        del assertion
         store = self._require_store()
         normalized = normalize_subject(subject)
         if position is not None and (normalized == "default" or normalized.startswith("user:")):
@@ -441,29 +538,35 @@ class BoxSecrets:
         if position is not None and position < 1:
             raise ValueError("position must be 1 or greater")
         ref = profile_ref(self._provider.name, profile_id)
-        if await store.meta(ref) is None:
+        if await self._translate(store.meta(ref)) is None:
             raise ProfileNotFound(profile_id)
         current = await self.bindings()
         actor = self._actor(identity)
         if normalized.startswith("role:"):
             ordered, result = _place_role(current.role, normalized, profile_id, replace, position)
-            await store.bind_roles(
-                self._namespace,
-                [
-                    (item_subject, profile_ref(self._provider.name, item_id))
-                    for item_subject, item_id in ordered
-                ],
-                actor=actor,
+            await self._translate(
+                store.bind_roles(
+                    self._namespace,
+                    [
+                        (item_subject, profile_ref(self._provider.name, item_id))
+                        for item_subject, item_id in ordered
+                    ],
+                    actor=actor,
+                    **self._identity_kw(assertion),
+                )
             )
         else:
             existed = _find_subject(current, normalized)
             if existed is not None and not replace:
                 raise BindingExists(existed.profile_id)
-            await store.bind(
-                self._namespace,
-                Subject.parse(normalized),
-                ref,
-                actor=actor,
+            await self._translate(
+                store.bind(
+                    self._namespace,
+                    Subject.parse(normalized),
+                    ref,
+                    actor=actor,
+                    **self._identity_kw(assertion),
+                )
             )
             result = BindResult(existed is not None, None)
         await self._bump()
@@ -476,17 +579,23 @@ class BoxSecrets:
         identity: KeystoneIdentity | None = None,
         assertion: str | None = None,
     ) -> None:
-        del assertion
         store = self._require_store()
         pairs: list[tuple[str, SecretRef]] = []
         for subject, profile_id in ordered:
             if not subject.startswith("role:") or normalize_subject(subject) != subject:
                 raise ValueError("invalid subject")
             ref = profile_ref(self._provider.name, profile_id)
-            if await store.meta(ref) is None:
+            if await self._translate(store.meta(ref)) is None:
                 raise ProfileNotFound(profile_id)
             pairs.append((subject, ref))
-        await store.bind_roles(self._namespace, pairs, actor=self._actor(identity))
+        await self._translate(
+            store.bind_roles(
+                self._namespace,
+                pairs,
+                actor=self._actor(identity),
+                **self._identity_kw(assertion),
+            )
+        )
         await self._bump()
 
     async def unbind(
@@ -496,10 +605,9 @@ class BoxSecrets:
         identity: KeystoneIdentity | None = None,
         assertion: str | None = None,
     ) -> str:
-        del assertion
         store = self._require_store()
         normalized = normalize_subject(subject)
-        found = await store.bindings(self._namespace)
+        found = await self._translate(store.bindings(self._namespace))
         match = next((item for item in found if item.subject == normalized), None)
         if match is None:
             raise BindingNotFound(normalized)
@@ -517,15 +625,31 @@ class BoxSecrets:
                     key=lambda item: item.position or 0,
                 )
             ]
-            await store.bind_roles(self._namespace, remaining, actor=actor)
+            await self._translate(
+                store.bind_roles(
+                    self._namespace,
+                    remaining,
+                    actor=actor,
+                    **self._identity_kw(assertion),
+                )
+            )
         else:
-            await store.unbind(self._namespace, Subject.parse(normalized), actor=actor)
+            await self._translate(
+                store.unbind(
+                    self._namespace,
+                    Subject.parse(normalized),
+                    actor=actor,
+                    **self._identity_kw(assertion),
+                )
+            )
         await self._bump()
         return profile_id
 
     async def bindings(self) -> Bindings:
         store = self._require_store()
-        rows = [self._binding(item) for item in await store.bindings(self._namespace)]
+        rows = [
+            self._binding(item) for item in await self._translate(store.bindings(self._namespace))
+        ]
         users = sorted(
             (item for item in rows if item.subject.startswith("user:")),
             key=lambda item: item.subject,
@@ -593,7 +717,7 @@ class BoxSecrets:
             removed += await anyio.to_thread.run_sync(lambda: self.db.purge_profile_links(moment))
         if self.links is not None:
             removed += await self.links.purge(moment)
-        if self._store is not None:
+        if self._store is not None and not self.remote:
             cutoff = moment - timedelta(days=retention_days())
             removed += await self._store.purge_audit(cutoff)
         return removed
@@ -663,6 +787,24 @@ class BoxSecrets:
         if self.schema_newer or self._store is None:
             raise StoreSchemaNewer(0, 0)
         return self._store
+
+    def _identity_kw(self, assertion: str | None) -> dict[str, str]:
+        if self.remote and assertion:
+            return {"identity": assertion}
+        return {}
+
+    def _person_verified(self, identity: KeystoneIdentity | None) -> bool:
+        if self.remote:
+            return False
+        return identity is not None
+
+    async def _translate(self, awaitable: Any):
+        try:
+            return await awaitable
+        except StoreUnavailable as exc:
+            raise SecretsServiceUnavailable() from exc
+        except PermissionDenied as exc:
+            raise SecretsServiceDenied(exc.code) from exc
 
     def _actor(self, identity: KeystoneIdentity | None) -> Actor:
         if identity is None:

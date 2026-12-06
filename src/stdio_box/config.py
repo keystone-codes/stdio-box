@@ -10,7 +10,7 @@ import os
 import re
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,12 +42,11 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    bearer_token: str
+    bearer_token: str = field(repr=False)
     identity_audience: str
     identity_jwks_url: str
     identity_issuer: str
     public_base_url: str
-    store_key: str
     provider: str
     provider_dir: str
     command: str
@@ -55,6 +54,10 @@ class Config:
     data_dir: str
     log_level: str
     allowed_hosts: tuple[str, ...]
+    store_key: str | None = field(default=None, repr=False)
+    secrets_backend: str = "local-sqlite"
+    secrets_url: str | None = None
+    secrets_token: str | None = field(default=None, repr=False)
     debug: bool = False
     child_argv_override: str | None = None
     max_instances: int = 8
@@ -145,9 +148,7 @@ def _parse(environ: Mapping[str, str]) -> tuple[Config | None, list[str]]:
     if not _https_base(public_base_url):
         errors.append("BOX_PUBLIC_BASE_URL")
 
-    store_key = environ.get("BOX_STORE_KEY", "")
-    if not _secret_ok(store_key):
-        errors.append("BOX_STORE_KEY")
+    secrets_backend, store_key, secrets_url, secrets_token = _parse_secrets_storage(environ, errors)
 
     provider = environ.get("BOX_PROVIDER", "").strip()
     if _PROVIDER_NAME.fullmatch(provider) is None:
@@ -194,7 +195,6 @@ def _parse(environ: Mapping[str, str]) -> tuple[Config | None, list[str]]:
             identity_jwks_url=jwks_url,
             identity_issuer=issuer,
             public_base_url=public_base_url,
-            store_key=store_key,
             provider=provider,
             provider_dir=provider_dir,
             command=command,
@@ -202,6 +202,10 @@ def _parse(environ: Mapping[str, str]) -> tuple[Config | None, list[str]]:
             data_dir=data_dir,
             log_level=log_level,
             allowed_hosts=allowed_hosts,
+            store_key=store_key,
+            secrets_backend=secrets_backend,
+            secrets_url=secrets_url,
+            secrets_token=secrets_token,
             debug=debug,
             child_argv_override=child_argv_override,
             max_instances=max_instances,
@@ -224,8 +228,68 @@ def read_spawner_settings(environ: Mapping[str, str]) -> tuple[bool, str | None]
     return environ.get("BOX_DEBUG") == "1", override or None
 
 
+def parse_secrets_storage(
+    environ: Mapping[str, str],
+) -> tuple[str, str | None, str | None, str | None, list[str]]:
+    """Return ``(backend, store_key, secrets_url, secrets_token, errors)``."""
+    errors: list[str] = []
+    backend, store_key, secrets_url, secrets_token = _parse_secrets_storage(environ, errors)
+    return backend, store_key, secrets_url, secrets_token, errors
+
+
+def _parse_secrets_storage(
+    environ: Mapping[str, str], errors: list[str]
+) -> tuple[str, str | None, str | None, str | None]:
+    explicit = environ.get("SECRETS_BACKEND", "").strip()
+    url_raw = environ.get("SECRETS_URL", "").strip()
+    token_raw = environ.get("SECRETS_TOKEN", "")
+
+    if explicit:
+        if explicit not in ("local-sqlite", "remote-http"):
+            errors.append("SECRETS_BACKEND")
+        backend = explicit if explicit in ("local-sqlite", "remote-http") else "local-sqlite"
+    elif url_raw:
+        backend = "remote-http"
+    else:
+        backend = "local-sqlite"
+
+    store_key: str | None = None
+    secrets_url: str | None = None
+    secrets_token: str | None = None
+    if backend == "local-sqlite":
+        candidate = environ.get("BOX_STORE_KEY", "")
+        if not _secret_ok(candidate):
+            errors.append("BOX_STORE_KEY")
+        else:
+            store_key = candidate
+        return backend, store_key, secrets_url, secrets_token
+
+    secrets_url = _secrets_service_url(url_raw)
+    if secrets_url is None:
+        errors.append("SECRETS_URL")
+    token = token_raw.strip()
+    if not token.startswith("sst_"):
+        errors.append("SECRETS_TOKEN")
+    else:
+        secrets_token = token
+    return backend, store_key, secrets_url, secrets_token
+
+
 def _secret_ok(value: str) -> bool:
     return len(value.encode("utf-8")) >= _MIN_SECRET_BYTES
+
+
+def _secrets_service_url(raw: str) -> str | None:
+    text = raw.strip()
+    if not text or any(character.isspace() for character in text):
+        return None
+    parsed = urlsplit(text)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return None
+    normalized = text.rstrip("/")
+    if normalized.endswith("/v1"):
+        return None
+    return text
 
 
 def _identity_http_url(raw: str) -> str | None:

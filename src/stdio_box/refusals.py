@@ -1,10 +1,13 @@
 """Tool errors returned to the client as one JSON text block."""
 
 import json
+import logging
 from dataclasses import dataclass
 from typing import Any
 
 import mcp.types as types
+
+_LOG = logging.getLogger("stdio_box.secrets")
 
 IDENTITY_REJECTED = "identity_rejected"
 NO_CREDENTIALS_PROFILE = "no_credentials_profile"
@@ -32,6 +35,8 @@ SNAPSHOT_INVALID = "snapshot_invalid"
 DESIRED_NOT_FOUND = "desired_not_found"
 DESIRED_INVALID = "desired_invalid"
 SYNC_PLAN_STALE = "sync_plan_stale"
+SECRETS_UNAVAILABLE = "secrets_unavailable"
+SECRETS_DENIED = "secrets_denied"
 
 
 @dataclass(frozen=True)
@@ -56,3 +61,25 @@ class Refusal:
             content=[types.TextContent(type="text", text=json.dumps(payload))],
             isError=True,
         )
+
+
+def secrets_unavailable_refusal() -> Refusal:
+    return Refusal(
+        SECRETS_UNAVAILABLE,
+        "The credentials service is not reachable. Try again later.",
+        "Ask an administrator to check the secrets service.",
+        retryable=True,
+    )
+
+
+def secrets_denied_refusal(code: str | None) -> Refusal:
+    token = code or "permission"
+    _LOG.warning("secrets_denied code=%s", token)
+    return Refusal(
+        SECRETS_DENIED,
+        f"The credentials service refused this box: {token}.",
+        (
+            "Check SECRETS_TOKEN: its name must be this box's registry entry name and it must "
+            "grant use, read-meta, bind and write on stdio-box/<provider>."
+        ),
+    )
