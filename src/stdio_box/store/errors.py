@@ -48,7 +48,3 @@ class BindingNotFound(StoreError):
     def __init__(self, subject: str) -> None:
         self.subject = subject
         super().__init__(f"binding not found: {subject}")
-
-
-class LinkNotFound(StoreError):
-    """The form link is missing, expired, or already extinguished."""

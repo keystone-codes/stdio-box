@@ -9,11 +9,11 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
+from keystone_secrets.protocol import AuditFilter
+from tests.support.accounts import Accounts
 
 from stdio_box.cli import credsctl_main
-from stdio_box.store.repo import Store
-
-pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
+from stdio_box.provider import load_provider
 
 PROVIDER_DIR = Path(__file__).resolve().parent / "data" / "packages" / "atlassian"
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
@@ -55,8 +55,9 @@ def _private(path: Path, text: str, mode: int = 0o600) -> Path:
     return path
 
 
-def _store(box: Path, key: str) -> Store:
-    return Store.open(box, key)
+def _store(box: Path, key: str) -> Accounts:
+    provider = load_provider(Path(os.environ["BOX_PROVIDER_DIR"]))
+    return Accounts.open(box, key, provider)
 
 
 def _three_profiles(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -105,6 +106,26 @@ bindings:
 
 def _sync(path: Path, *extra: str) -> list[str]:
     return ["sync", "--file", str(path), "--no-check", *extra, "--json"]
+
+
+def test_same_profile_uses_box_sync(
+    box: Path,
+    store_key: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = _three_profiles(box.parent, monkeypatch)
+    assert _invoke(_sync(path), capsys)[0] == 0
+    code, out, err = _invoke(_sync(path), capsys)
+    assert code == 0
+    assert err == ""
+    body = json.loads(out)["result"]
+    assert {row["action"] for row in body["profiles"]} == {"unchanged"}
+    assert TOKEN not in out
+    store = _store(box, store_key)
+    events = store._run(store.secrets.audit(AuditFilter(event="use")))
+    assert any(event.purpose == "box.sync" for event in events)
+    store.close()
 
 
 def test_sync_creates_then_leaves_an_unchanged_box_alone(
@@ -492,7 +513,7 @@ bindings:
     assert "did not accept these values (HTTP 401)" in result["errors"][0]["message"]
     assert GOOD not in out and REJECTED not in out and REJECTED not in err
 
-    store = Store.open(box, os.environ["BOX_STORE_KEY"])
+    store = _store(box, os.environ["BOX_STORE_KEY"])
     assert store.get_profile("echo-http/bad") is None
     assert store.get_profile("echo-http/good").last_check_ok is True
     users = {item.subject: item.profile_id for item in store.bindings("echo-http").user}
@@ -529,7 +550,7 @@ def test_profile_list_shows_managed_by(
     assert code == 0
     lines = out.splitlines()
     assert "atlassian/alexey  jira_cloud  ready  managed_by: credsctl sync" in lines
-    assert "atlassian/manual  jira_cloud  awaiting_secrets  managed_by: -" in lines
+    assert "atlassian/manual  jira_cloud  ready  managed_by: -" in lines
 
 
 @pytest.mark.parametrize(

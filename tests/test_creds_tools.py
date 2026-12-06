@@ -7,7 +7,7 @@ import socket
 import sys
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -15,22 +15,23 @@ import pytest
 import respx
 import yaml
 from jsonschema import Draft202012Validator
+from keystone_secrets.forms import form_csrf_key
+from keystone_secrets.protocol import AuditFilter
 from starlette.testclient import TestClient
-from tests.support.facade import TEST_STORE_KEY, make_config, make_token, test_identity_keys
+from tests.support.accounts import Accounts
+from tests.support.facade import make_config, make_token, test_identity_keys
 from tests.support.routing import ECHO_DIR, ECHO_SERVER, load_echo
 
 from stdio_box.catalog import build_catalog
 from stdio_box.cli import main
 from stdio_box.creds_tools import TOOLS, CredsDeps
+from stdio_box.forms import BoxForms
 from stdio_box.forward import StoreForwarder, render_whoami
 from stdio_box.http_app import build_app
 from stdio_box.instances import InstanceManager
 from stdio_box.provider import Check, Field, HttpAuth, HttpCheck, Variant, load_provider
 from stdio_box.resolver import resolve
 from stdio_box.spawner import InlineSpawner, allowlist_for
-from stdio_box.store.repo import Store
-
-pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
 
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
 ORIGIN = "https://echo.example"
@@ -273,9 +274,7 @@ def test_form_unavailable(tmp_path: Path) -> None:
         )
         assert refused["code"] == "form_unavailable"
         assert "credsctl profile import echo/main" in refused["hint"]
-        profile = store.get_profile("echo/main")
-        assert profile is not None
-        assert profile.state == "awaiting_secrets"
+        assert store.get_profile("echo/main") is None
 
 
 def test_check_failed(tmp_path: Path) -> None:
@@ -487,10 +486,146 @@ def test_creds_check_starts_instance(tmp_path: Path) -> None:
         assert list(manager._slots.values()) == [profile_id]
 
 
+class _Clock:
+    def __init__(self) -> None:
+        self.now = datetime(2026, 10, 15, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+def test_create_with_secrets_writes_nothing_until_form(tmp_path: Path) -> None:
+    with _echo_client(tmp_path) as (client, store, _manager, _provider):
+        created = _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        assert created["state"] == "awaiting_secrets"
+        assert store.get_profile("echo/main", include_pending=False) is None
+        listed = _ok(_call(client, "creds_profiles", {}))
+        assert listed["profiles"][0]["state"] == "awaiting_secrets"
+        assert listed["profiles"][0]["version"] == 0
+        again = _error(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        assert again["code"] == "profile_exists"
+
+
+def test_pending_profile_disappears_with_link(tmp_path: Path) -> None:
+    clock = _Clock()
+    with _echo_client(tmp_path, clock=clock) as (client, store, _manager, _provider):
+        _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        assert store.get_profile("echo/main") is not None
+        clock.now += timedelta(seconds=901)
+        assert store.get_profile("echo/main") is None
+        again = _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        assert again["state"] == "awaiting_secrets"
+
+
+def test_bind_pending_profile_refused(tmp_path: Path) -> None:
+    with _echo_client(tmp_path) as (client, _store, _manager, _provider):
+        _ok(
+            _call(
+                client,
+                "creds_profile_create",
+                {
+                    "name": "main",
+                    "variant": "token",
+                    "fields": {"ECHO_URL": "https://echo.invalid"},
+                },
+            )
+        )
+        refused = _error(
+            _call(client, "creds_bind", {"subject": "role:dev", "profile": "echo/main"})
+        )
+        assert refused["code"] == "profile_needs_reentry"
+
+
+def test_rotate_nonsecret_uses_box_rotate(tmp_path: Path) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"name": "Ada"})
+
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route().mock(side_effect=respond)
+        with _http_client(tmp_path) as (client, store, manager, provider):
+            profile_id = _seed_account(store, provider.name)
+            before = store.get_profile(profile_id).version
+            _ok(_call(client, "creds_check", {"profile": profile_id}))
+            assert manager.current(profile_id) is not None
+            saved = _ok(
+                _call(
+                    client,
+                    "creds_profile_rotate",
+                    {
+                        "profile": profile_id,
+                        "replace_secrets": False,
+                        "fields": {"ECHO_LABEL": "new-label"},
+                    },
+                )
+            )
+            assert saved["state"] == "ready"
+            assert store.get_profile(profile_id).version == before + 1
+            assert manager.current(profile_id) is None
+            events = store._run(store.secrets.audit(AuditFilter(event="use")))
+            matched = [event for event in events if event.purpose == "box.rotate"]
+            assert matched
+            assert matched[-1].person_verified is True
+
+
+def test_check_and_snapshot_purposes(tmp_path: Path) -> None:
+    with _echo_client(tmp_path) as (client, store, _manager, _provider):
+        profile_id = _seed(store, "main")
+        _ok(_call(client, "creds_bind", {"subject": "user:ann@example.com", "profile": profile_id}))
+        checked = _ok(_call(client, "creds_check", {"profile": profile_id}))
+        assert checked["ok"] is True
+        _ok(_call(client, "creds_snapshot_tools", {}, sub="ann@example.com"))
+        events = store._run(store.secrets.audit(AuditFilter(event="use")))
+        purposes = {event.purpose for event in events}
+        assert "box.check" in purposes
+        assert "box.snapshot" in purposes
+        assert any(event.person_verified for event in events if event.purpose == "box.check")
+        assert any(event.person_verified for event in events if event.purpose == "box.snapshot")
+
+
 @contextmanager
-def _echo_client(tmp_path: Path, **overrides):
+def _echo_client(tmp_path: Path, *, clock=None, **overrides):
     provider, catalog, names = load_echo()
-    yield from _open_client(tmp_path, provider, catalog, names, **overrides)
+    yield from _open_client(tmp_path, provider, catalog, names, clock=clock, **overrides)
 
 
 @contextmanager
@@ -502,14 +637,7 @@ def _http_client(tmp_path: Path):
     yield from _open_client(tmp_path, provider, catalog, names)
 
 
-def _open_client(tmp_path: Path, provider, catalog, names, **overrides):
-    import anyio
-
-    store = Store.open(
-        tmp_path / "data",
-        TEST_STORE_KEY,
-        field_names=[field.name for field in provider.fields],
-    )
+def _open_client(tmp_path: Path, provider, catalog, names, *, clock=None, **overrides):
     settings = {
         "data_dir": str(tmp_path / "data"),
         "allowed_hosts": ("echo.example",),
@@ -517,11 +645,12 @@ def _open_client(tmp_path: Path, provider, catalog, names, **overrides):
     }
     settings.update(overrides)
     config = make_config(**settings)
+    store = Accounts.open(tmp_path / "data", config.store_key, provider, clock=clock)
     argv = [sys.executable, str(ECHO_SERVER)]
     slot_root = str(tmp_path / "slots")
     manager = InstanceManager(
         InlineSpawner(allowlist_for(argv[0]), slot_root=slot_root),
-        store,
+        store.secrets,
         provider,
         catalog,
         argv,
@@ -531,31 +660,44 @@ def _open_client(tmp_path: Path, provider, catalog, names, **overrides):
         start_timeout_seconds=15,
         slot_root=slot_root,
     )
-    forwarder = StoreForwarder(store, provider, catalog, manager, call_timeout_seconds=30)
+    forwarder = StoreForwarder(store.secrets, provider, catalog, manager, call_timeout_seconds=30)
 
     async def whoami(identity):
-        def _resolve():
-            return render_whoami(provider, identity, resolve(store, provider, identity))
+        resolution = await resolve(store.secrets, provider, identity)
+        return render_whoami(provider, identity, resolution)
 
-        return await anyio.to_thread.run_sync(_resolve)
-
+    forms = None
+    if store.secrets.links is not None:
+        forms = BoxForms(
+            config=config,
+            provider=provider,
+            secrets=store.secrets,
+            manager=manager,
+            links=store.secrets.links,
+            csrf_key=form_csrf_key(config.store_key),
+        )
     app = build_app(
         config,
         provider,
         catalog,
         forwarder,
-        store,
+        store.secrets,
         whoami=whoami,
         background=manager.run,
         form_stats=manager,
-        creds=CredsDeps(config, store, manager, catalog),
+        creds=CredsDeps(config, store.secrets, manager, catalog, forms),
+        forms=forms,
         identity_keys=test_identity_keys(),
     )
     try:
         with TestClient(app, base_url="http://echo.example") as client:
-            yield client, store, manager, provider
+            store.use_portal(client.portal)
+            try:
+                yield client, store, manager, provider
+            finally:
+                store.close()
     finally:
-        store.close()
+        pass
 
 
 def _account_provider():
@@ -603,7 +745,7 @@ def _account_provider():
     return replace(base, fields=fields, variants=(account, label))
 
 
-def _seed(store: Store, name: str) -> str:
+def _seed(store: Accounts, name: str) -> str:
     profile_id = f"echo/{name}"
     store.create_profile(
         profile_id,
@@ -618,7 +760,7 @@ def _seed(store: Store, name: str) -> str:
     return profile_id
 
 
-def _seed_account(store: Store, provider_name: str) -> str:
+def _seed_account(store: Accounts, provider_name: str) -> str:
     profile_id = f"{provider_name}/shared"
     store.create_profile(
         profile_id,

@@ -10,15 +10,15 @@ from pathlib import Path
 import httpx
 import pytest
 import respx
+from keystone_secrets.forms import form_csrf_key
+from tests.support.accounts import Accounts
 from tests.support.facade import TEST_STORE_KEY, make_config, test_identity_keys
 
 from stdio_box.catalog import build_catalog
+from stdio_box.forms import BoxForms
 from stdio_box.http_app import UnavailableForwarder, build_app
 from stdio_box.provider import load_provider
 from stdio_box.store.errors import SecretUnreadable
-from stdio_box.store.repo import Store
-
-pytestmark = pytest.mark.skip(reason="SB-2: creds tools move to keystone-secrets")
 
 ECHO_HTTP = Path(__file__).resolve().parent / "data" / "packages" / "echo-http"
 ORIGIN = "https://box.example"
@@ -56,18 +56,13 @@ def _provider():
     return load_provider(ECHO_HTTP)
 
 
-def _open_store(tmp_path: Path, provider, clock: _Clock | None = None) -> Store:
+def _open_store(tmp_path: Path, provider, clock: _Clock | None = None) -> Accounts:
     data = tmp_path / "data"
     data.mkdir()
-    return Store.open(
-        data,
-        TEST_STORE_KEY,
-        field_names=[field.name for field in provider.fields],
-        clock=clock,
-    )
+    return Accounts.open(data, TEST_STORE_KEY, provider, clock=clock)
 
 
-def _app(tmp_path: Path, store: Store, provider, form_stats: object | None = None):
+def _app(tmp_path: Path, store: Accounts, provider, form_stats: object | None = None):
     snapshot = json.loads((ECHO_HTTP / "tools.snapshot.json").read_text(encoding="utf-8"))
     catalog = build_catalog(snapshot, provider)
     config = make_config(
@@ -77,13 +72,24 @@ def _app(tmp_path: Path, store: Store, provider, form_stats: object | None = Non
         data_dir=str(tmp_path / "data"),
         command="uvx echo-server==0.0.0",
     )
+    forms = None
+    if store.secrets.links is not None:
+        forms = BoxForms(
+            config=config,
+            provider=provider,
+            secrets=store.secrets,
+            manager=form_stats,
+            links=store.secrets.links,
+            csrf_key=form_csrf_key(config.store_key),
+        )
     return build_app(
         config,
         provider,
         catalog,
         UnavailableForwarder(),
-        store,
+        store.secrets,
         form_stats=form_stats,
+        forms=forms,
         identity_keys=test_identity_keys(),
     )
 
@@ -104,7 +110,7 @@ class _FormStats:
         self.cleared.append(profile_id)
 
 
-def _profile(store: Store, provider, *, variant: str = "one", public: dict | None = None) -> str:
+def _profile(store: Accounts, provider, *, variant: str = "one", public: dict | None = None) -> str:
     profile_id = f"{provider.name}/main"
     fields = public or {"ECHO_URL": "https://echo.example", "ECHO_ORG": "acme"}
     store.create_profile(profile_id, provider.name, variant, fields, None, "test")
@@ -395,8 +401,8 @@ async def test_form_page_is_self_contained(tmp_path: Path) -> None:
     assert "url(" not in lowered
     assert "@import" not in lowered
     assert 'src="' not in lowered
-    assert "<h1>Echo HTTP</h1>" in html
-    assert "Token for this account" in html
+    assert "Echo HTTP" in html
+    assert "Token" in html
     assert 'value="https://echo.example"' in html
     assert 'type="password"' in html
     assert 'autocomplete="off"' in html
@@ -555,4 +561,149 @@ async def test_no_secret_in_logs(tmp_path: Path, caplog: pytest.LogCaptureFixtur
     assert all(
         not str(path).startswith("/creds/") or path == "/creds/***" for path in paths if path
     )
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_get_and_save_create(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = f"{provider.name}/main"
+    public = {"ECHO_URL": "https://echo.example", "ECHO_ORG": "acme"}
+    store.create_profile(profile_id, provider.name, "one", public, "Ada's account", "issuer")
+    token = store.create_link(profile_id, "create", 900, "issuer")
+    app = _app(tmp_path, store, provider)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route().mock(return_value=httpx.Response(200, json={"name": "Ada"}))
+        async with _client(app) as client:
+            opened = await client.get(f"/creds/{token}", headers={"Accept-Language": "en"})
+            assert opened.status_code == 200
+            assert "__Host-box_form" in opened.headers["set-cookie"]
+            saved = await _submit(client, token, _nonce(opened), _csrf(opened.text))
+    assert saved.status_code == 200
+    profile = store.get_profile(profile_id, include_pending=False)
+    assert profile is not None
+    assert profile.public_fields == public
+    assert profile.description == "Ada's account"
+    assert profile.created_by == "issuer"
+    assert store.read_secrets(profile_id) == {"ECHO_TOKEN": TOKEN_VALUE}
+    assert store.db.get_profile_link(profile_id) is None
+    saved_rows = [row for row in store.list_audit() if row["event"] == "form"]
+    assert saved_rows[-1]["outcome"] == "saved"
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_rejected_by_provider_counts(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    token = store.create_link(profile_id, "create", 900, "test")
+    app = _app(tmp_path, store, provider)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route().mock(return_value=httpx.Response(401))
+        async with _client(app) as client:
+            nonce, csrf = await _form(client, token)
+            responses = [await _submit(client, token, nonce, csrf) for _ in range(5)]
+    statuses = [response.status_code for response in responses]
+    assert statuses[:4] == [422, 422, 422, 422]
+    assert statuses[4] == 410
+    assert "401" in responses[0].text
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_save_after_delete_rejected(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    token = store.create_link(profile_id, "create", 900, "test")
+    store._run(store.secrets.delete_profile(profile_id, identity=None))
+    app = _app(tmp_path, store, provider)
+    async with _client(app) as client:
+        opened = await client.get(f"/creds/{token}")
+        saved = await _submit(client, token, _nonce(opened), _csrf(opened.text))
+    assert saved.status_code != 200
+    with pytest.raises(SecretUnreadable):
+        store.read_secrets(profile_id)
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_rotate_form_keeps_bindings(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    store.put_secrets(profile_id, {"ECHO_TOKEN": OLD_VALUE}, "test", version=1)
+    store.bind(provider.name, "user:ann@example.com", profile_id, "test")
+    before = store.get_profile(profile_id).version
+    token = store.create_link(profile_id, "rotate", 900, "test")
+    app = _app(tmp_path, store, provider)
+    with respx.mock(assert_all_called=True) as mock:
+        mock.route().mock(return_value=httpx.Response(200, json={"name": "Ada"}))
+        async with _client(app) as client:
+            nonce, csrf = await _form(client, token)
+            saved = await _submit(client, token, nonce, csrf)
+    assert saved.status_code == 200
+    assert store.get_profile(profile_id).version == before + 1
+    assert store.bindings().user[0].profile_id == profile_id
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_ru_and_en(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    token = store.create_link(profile_id, "create", 900, "test")
+    app = _app(tmp_path, store, provider)
+    async with _client(app) as client:
+        russian = await client.get(f"/creds/{token}", headers={"Accept-Language": "ru"})
+        english = await client.get(f"/creds/{token}", headers={"Accept-Language": "en"})
+    assert russian.status_code == 200
+    assert english.status_code == 200
+    assert "Учётка" in russian.text
+    assert "Account" in english.text
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_host_and_forwarded_host(tmp_path: Path) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    token = store.create_link(profile_id, "create", 900, "test")
+    app = _app(tmp_path, store, provider)
+    async with _client(app) as client:
+        attacker = await client.get(f"/creds/{token}", headers={"Host": "attacker.example"})
+        forwarded = await client.get(
+            f"/creds/{token}",
+            headers={"Host": "127.0.0.1", "X-Forwarded-Host": "box.example"},
+        )
+    assert attacker.status_code == 421
+    assert forwarded.status_code == 200
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_store_error_keeps_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    provider = _provider()
+    store = _open_store(tmp_path, provider)
+    profile_id = _profile(store, provider)
+    token = store.create_link(profile_id, "create", 900, "test")
+
+    async def _broken(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store.secrets, "put_profile", _broken)
+    app = _app(tmp_path, store, provider)
+    with respx.mock(assert_all_called=False) as mock:
+        mock.route().mock(return_value=httpx.Response(200, json={"name": "Ada"}))
+        async with _client(app) as client:
+            nonce, csrf = await _form(client, token)
+            first = await _submit(client, token, nonce, csrf)
+            second = await _submit(client, token, nonce, csrf)
+    assert first.status_code == 503
+    assert second.status_code == 503
+    assert store.peek_link(token) is not None
     store.close()

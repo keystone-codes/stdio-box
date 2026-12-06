@@ -10,7 +10,6 @@ profile the provider rejects is skipped and the rest is applied; that run
 exits 6.
 """
 
-import asyncio
 import hmac
 import json
 import os
@@ -38,7 +37,7 @@ from stdio_box.desired import (
 )
 from stdio_box.desired import DesiredError as _Input
 from stdio_box.provider import Provider, ProviderError, load_provider
-from stdio_box.secrets import BoxSecrets
+from stdio_box.secrets import NO_SECRETS_FIELD, BoxPurpose, BoxSecrets, normalize_subject
 from stdio_box.store.boxdb import BoxDb
 from stdio_box.store.errors import (
     BindingExists,
@@ -49,7 +48,6 @@ from stdio_box.store.errors import (
     SecretUnreadable,
     StoreSchemaNewer,
 )
-from stdio_box.store.repo import Store, normalize_subject
 from stdio_box.url_policy import url_policy_from_mapping
 
 _USAGE = """usage: credsctl [--json] <command> [<args>]
@@ -196,7 +194,7 @@ async def _dispatch_async(args: list[str]) -> dict:
     if command == "bindings":
         return await _bindings(rest)
     if command == "sync":
-        raise _Unavailable("credsctl sync arrives in the next build")
+        return await _sync(rest)
     if command == "store":
         return await _store(rest)
     if command == "audit":
@@ -495,7 +493,7 @@ async def _bindings(args: list[str]) -> dict:
         await secrets.close()
 
 
-def _sync(args: list[str]) -> dict:
+async def _sync(args: list[str]) -> dict:
     flags, positional = _parse_flags(
         args, options={"--file"}, switches={"--dry-run", "--prune", "--no-check"}
     )
@@ -513,36 +511,49 @@ def _sync(args: list[str]) -> dict:
         text = file_path.read_text(encoding="utf-8")
         base = file_path.resolve().parent
     wanted = parse_desired(provider, text, base)
-    store = _open_store(provider)
+    secrets = await _open_secrets(provider)
     try:
-        return _apply_sync(
+        return await _apply_sync(
             provider,
-            store,
+            secrets,
             wanted,
             dry_run=bool(flags["--dry-run"]),
             prune=bool(flags["--prune"]),
             check=not flags["--no-check"],
         )
     finally:
-        store.close()
+        await secrets.close()
 
 
-def _apply_sync(
+async def _apply_sync(
     provider: Provider,
-    store: Store,
+    secrets: BoxSecrets,
     wanted: DesiredSet,
     *,
     dry_run: bool,
     prune: bool,
     check: bool,
 ) -> dict:
-    existing = {profile.id: profile for profile in store.list_profiles(provider.name)}
+    existing = {profile.id: profile for profile in await secrets.list_profiles()}
     check_binding_targets(wanted, set(existing))
     errors: list[dict] = []
     rows: list[dict] = []
     skipped: set[str] = set()
+    database = _database(secrets)
+
+    def audit(profile_id: str | None, detail: dict) -> None:
+        database.record(
+            "admin",
+            sub=_ACTOR,
+            outcome="ok",
+            profile_id=profile_id,
+            detail={"command": "sync", **detail},
+        )
+
     for profile_id, profile in wanted.profiles.items():
-        row = _sync_profile(provider, store, existing.get(profile_id), profile, dry_run, check)
+        row = await _sync_profile(
+            provider, secrets, existing.get(profile_id), profile, dry_run, check, audit
+        )
         rows.append(row)
         if row["action"] == "skipped":
             skipped.add(profile_id)
@@ -550,27 +561,22 @@ def _apply_sync(
     # A new profile that was skipped does not exist; bindings to it are skipped too.
     missing = {profile_id for profile_id in skipped if profile_id not in existing}
     binding_rows: list[dict] = []
-
-    def audit(profile_id: str | None, detail: dict) -> None:
-        _sync_audit(store, profile_id, detail)
-
     if wanted.bindings is not None:
-        final = sync_bindings(
-            provider,
-            store,
+        final = await sync_bindings(
+            secrets,
             wanted.bindings,
             missing,
             binding_rows,
             errors,
             dry_run=dry_run,
             prune=prune,
-            actor=_ACTOR,
             audit=audit,
+            waiting=set(),
         )
     else:
-        final = current_bindings(provider, store)
-    left = not_in_set(
-        store,
+        final = await current_bindings(secrets)
+    left = await not_in_set(
+        secrets,
         existing,
         set(wanted.profiles),
         final,
@@ -592,16 +598,17 @@ def _apply_sync(
     return result
 
 
-def _sync_profile(
+async def _sync_profile(
     provider: Provider,
-    store: Store,
+    secrets: BoxSecrets,
     current,
     wanted: WantedProfile,
     dry_run: bool,
     check: bool,
+    audit,
 ) -> dict:
     row: dict = {"profile": wanted.id, "variant": wanted.variant.name}
-    if current is not None and _same_profile(store, current, wanted):
+    if current is not None and await _same_profile(secrets, current, wanted):
         row["action"] = "unchanged"
         return row
     action = "created" if current is None else "rotated"
@@ -610,14 +617,12 @@ def _sync_profile(
         return row
     check_result = None
     if check:
-        check_result = asyncio.run(
-            run_checks(
-                provider,
-                wanted.variant,
-                {**wanted.public, **wanted.secret},
-                instances=None,
-                config=url_policy_from_mapping(os.environ),
-            )
+        check_result = await run_checks(
+            provider,
+            wanted.variant,
+            {**wanted.public, **wanted.secret},
+            instances=None,
+            config=url_policy_from_mapping(os.environ),
         )
         if check_result.ok is False:
             row.update(action="skipped", check="rejected")
@@ -627,28 +632,21 @@ def _sync_profile(
                 "message": _rejection_message(wanted.variant, check_result),
             }
             return row
+    description = wanted.description
+    if current is not None and description is None:
+        description = current.description
     try:
-        if current is None:
-            store.create_profile(
-                wanted.id,
-                provider.name,
-                wanted.variant.name,
-                wanted.public,
-                wanted.description,
-                _ACTOR,
-                managed_by=SYNC_MARK,
-            )
-            store.put_secrets(wanted.id, wanted.secret, _ACTOR, version=1)
-        else:
-            store.rotate_profile(
-                wanted.id,
-                variant=wanted.variant.name,
-                public_fields=wanted.public,
-                secrets=wanted.secret,
-                by=_ACTOR,
-                description=wanted.description,
-                managed_by=SYNC_MARK,
-            )
+        await secrets.put_profile(
+            wanted.id,
+            variant=wanted.variant.name,
+            public_fields=wanted.public,
+            secrets=wanted.secret,
+            description=description,
+            managed_by=SYNC_MARK,
+            by=_ACTOR,
+            identity=None,
+            create_only=current is None,
+        )
     except (ProfileExists, ProfileNotFound):
         row["action"] = "skipped"
         row["error"] = {
@@ -658,41 +656,30 @@ def _sync_profile(
         }
         return row
     if check_result is not None:
-        store.set_check(
+        await secrets.set_check(
             wanted.id, check_result.ok, check_result.identity, datetime.now(timezone.utc)
         )
     row["check"] = "skipped" if not check else _check_label(check_result)
-    _sync_audit(
-        store, wanted.id, {"action": action, "check": row["check"], "variant": wanted.variant.name}
-    )
+    audit(wanted.id, {"action": action, "check": row["check"], "variant": wanted.variant.name})
     return row
 
 
-def _same_profile(store: Store, current, wanted: WantedProfile) -> bool:
+async def _same_profile(secrets: BoxSecrets, current, wanted: WantedProfile) -> bool:
     if current.variant != wanted.variant.name or current.public_fields != wanted.public:
         return False
     if wanted.description is not None and current.description != wanted.description:
         return False
     try:
-        stored = store.read_secrets(current.id)
+        stored = await secrets.use_profile(current, BoxPurpose.SYNC, None)
     except SecretUnreadable:
         return False
     # Compared in memory; neither side is printed or logged.
-    return hmac.compare_digest(_canonical(stored), _canonical(wanted.secret))
+    visible = {key: value for key, value in stored.items() if key != NO_SECRETS_FIELD}
+    return hmac.compare_digest(_canonical(visible), _canonical(wanted.secret))
 
 
 def _canonical(values: dict) -> bytes:
     return json.dumps(values, sort_keys=True, separators=(",", ":")).encode("utf-8")
-
-
-def _sync_audit(store: Store, profile_id: str | None, detail: dict) -> None:
-    store.record(
-        "admin",
-        sub=_ACTOR,
-        outcome="ok",
-        profile_id=profile_id,
-        detail={"command": "sync", **detail},
-    )
 
 
 async def _store(args: list[str]) -> dict:
@@ -922,27 +909,6 @@ async def _open_secrets(provider: Provider | None = None) -> BoxSecrets:
         await opened.close()
         raise StoreSchemaNewer(0, 0)
     return opened
-
-
-def _open_store(provider: Provider | None = None) -> Store:
-    if provider is None:
-        provider = _load_provider()
-    data_dir = os.environ.get("BOX_DATA_DIR", "/data")
-    store_key = os.environ.get("BOX_STORE_KEY")
-    if not store_key:
-        raise _Usage("BOX_STORE_KEY is required")
-    if len(store_key.encode("utf-8")) < 32:
-        raise _Usage("BOX_STORE_KEY must be at least 32 bytes")
-    try:
-        return Store.open(
-            data_dir,
-            store_key,
-            field_names=[field.name for field in provider.fields],
-        )
-    except StoreSchemaNewer:
-        raise
-    except OSError as exc:
-        raise _Unavailable("the store could not be opened") from exc
 
 
 def _position(raw: str | None) -> int | None:

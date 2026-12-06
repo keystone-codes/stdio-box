@@ -1,13 +1,18 @@
 """Audit rows and the log line that replaces `sub` with `sub_hash`."""
 
+import hashlib
+import hmac
 import json
 import logging
 import sqlite3
 from datetime import datetime, timedelta
 
-from stdio_box.store.crypto import sub_hash
-
 logger = logging.getLogger("stdio_box.audit")
+
+
+def sub_hash(audit_key: bytes, sub: str) -> str:
+    """First 16 hex characters of HMAC-SHA256(audit subkey, sub)."""
+    return hmac.new(audit_key, sub.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
 
 
 def record(
