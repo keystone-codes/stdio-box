@@ -1,10 +1,10 @@
 schema_version: 1
 kind: service
 name: atlassian
-version: 1.1.4
+version: 2.0.0
 publisher: keystone-codes
 summary: "Atlassian (Jira and Confluence) tools (mcp-atlassian 0.23.1) behind Keystone; each person, service or role uses its own account."
-homepage: https://github.com/keystone-codes/stdio-box/tree/atlassian/v1.1.4/packages/atlassian
+homepage: https://github.com/keystone-codes/stdio-box/tree/atlassian/v2.0.0/packages/atlassian
 compat:
   keystone_mcp: ">=0.5.0,<2.0"
   contracts: [upstream-registry/1, identity-assertion/1]
@@ -162,7 +162,9 @@ mcp:
     - creds_sync
 identity:
   signed_assertion: required
-  secret_env: BOX_IDENTITY_SECRET
+  alg: ES256
+  jwks_url_env: BOX_IDENTITY_JWKS_URL
+  issuer_env: BOX_IDENTITY_ISSUER
   audience_env: BOX_IDENTITY_AUDIENCE
 containers:
   mcp:
@@ -188,7 +190,15 @@ containers:
       path: /healthz
       interval: 10s
       start_period: 300s
-needs: []
+needs:
+  - kind: secrets
+    version: 1
+    optional: true
+    namespace: stdio-box/atlassian
+    containers: [mcp]
+    bind_env:
+      url: SECRETS_URL
+      token: SECRETS_TOKEN
 requires: []
 public_paths:
   - /creds/

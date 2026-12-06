@@ -445,6 +445,8 @@ Accounts can live on the box volume or in a shared secrets service for the conto
 | `SECRETS_TOKEN` | — | Required for `remote-http`: value starting with `sst_` (not a file path) |
 | `BOX_STORE_KEY` | — | Required only for `local-sqlite`; not read in `remote-http` |
 
+Setting `SECRETS_URL` together with `SECRETS_BACKEND=local-sqlite` is a configuration error (`config error: SECRETS_URL is set but SECRETS_BACKEND is local-sqlite`).
+
 **`local-sqlite`:** `secrets.sqlite3` on the data volume, encrypted with `BOX_STORE_KEY`.
 
 **`remote-http`:** contour secrets service (`keystone-secrets serve` or Keystone). `BOX_STORE_KEY` is not used. The volume keeps `box.sqlite3` (call audit, snapshots, status, checks, desired sets, form-link index).

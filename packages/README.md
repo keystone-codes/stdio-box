@@ -27,3 +27,11 @@ npm install --package-lock-only
 `tools.snapshot.json` comes from `keystonectl package wrap-stdio`, which runs `stdio-box snapshot-tools` in the image.
 
 Names for this release, without a `-box` suffix: `atlassian` (Jira and Confluence), `notion`, `tavily`, `yandex-tracker`, and `yandex-wiki`. Each of those directories is a provider package. The echo server and the atlassian descriptor used by tests live under `tests/data/packages/`.
+
+## Where a package keeps accounts
+
+Each provider package declares `needs: secrets` with `optional: true`. If the operator does not connect a shared secrets resource, the box keeps accounts in its own store (`secrets.sqlite3` on the `store` volume, key `BOX_STORE_KEY`). `keystonectl` warns with `optional_resource_skipped`.
+
+If the operator answers `KEYSTONE_SETUP_RESOURCE_SECRETS=external` or `catalog`, `keystonectl` sets `SECRETS_URL` and `SECRETS_TOKEN` on the box container. The token is issued for the gateway registry entry name with grants `use,read-meta,bind,write` on namespace `stdio-box/<package>`. When a resource is bound later on an install that skipped it, `keystonectl` warns `optional_resource_now_bound`. Changing store mode does not move existing accounts; enter them again.
+
+Packages at `2.0.0` require `keystonectl` `0.3.0`, gateway signing key `KEYSTONE_MCP_IDENTITY_SIGNING_KEY`, and the gateway service name in `KEYSTONE_MCP_ALLOWED_HOSTS` (otherwise install fails with `identity_signing_key_missing` or `identity_jwks_unreachable`).

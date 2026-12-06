@@ -5,6 +5,7 @@ belong in this file beside this test, not in a second copy of the scan.
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -22,6 +23,20 @@ _IMAGE_REF = re.compile(
     r"^ghcr\.io/keystone-codes/stdio-box:"
     r"(?P<tag>[0-9]+\.[0-9]+\.[0-9]+)@sha256:(?P<digest>[0-9a-f]{64})$"
 )
+KEYSTONECTL = os.environ.get(
+    "KEYSTONECTL_LINT",
+    "keystonectl @ git+https://github.com/keystone-codes/keystonectl@606d33a4b027b461f8fe4c855ec2a6ccb3ea66a7",
+)
+
+
+def _keystonectl_src() -> str | None:
+    configured = os.environ.get("KEYSTONECTL_SRC")
+    if configured:
+        return configured
+    local = ROOT.parent / "release-keystonectl-0.3.0"
+    if (local / "pyproject.toml").is_file():
+        return str(local)
+    return None
 
 
 def _package_dirs() -> list[Path]:
@@ -41,8 +56,31 @@ def test_provider_package(package: Path) -> None:
 
     provider = load_provider(package)
     assert provider.name == package.name
-    manifest = yaml.safe_load((package / "keystone-service.yaml").read_text(encoding="utf-8"))
+    manifest_path = package / "keystone-service.yaml"
+    manifest_text = manifest_path.read_text(encoding="utf-8")
+    manifest = yaml.safe_load(manifest_text)
     assert manifest["name"] == package.name
+    assert manifest["identity"] == {
+        "signed_assertion": "required",
+        "alg": "ES256",
+        "jwks_url_env": "BOX_IDENTITY_JWKS_URL",
+        "issuer_env": "BOX_IDENTITY_ISSUER",
+        "audience_env": "BOX_IDENTITY_AUDIENCE",
+    }
+    assert manifest["needs"] == [
+        {
+            "kind": "secrets",
+            "version": 1,
+            "optional": True,
+            "namespace": f"stdio-box/{package.name}",
+            "containers": ["mcp"],
+            "bind_env": {"url": "SECRETS_URL", "token": "SECRETS_TOKEN"},
+        }
+    ]
+    assert "BOX_IDENTITY_SECRET" not in manifest_text
+    assert manifest["homepage"].endswith(
+        f"/tree/{package.name}/v{manifest['version']}/packages/{package.name}"
+    )
     namespace = manifest["mcp"]["namespace"]
     assert namespace == package.name.replace("-", "_")
     defaults = {item["name"]: item.get("default") for item in manifest["containers"]["mcp"]["env"]}
@@ -161,8 +199,13 @@ def _policy_example(package: Path, namespace: str) -> bytes:
 
 
 def _assert_lint(package: Path) -> None:
+    src = _keystonectl_src()
+    if src:
+        cmd = ["uv", "run", "--project", src, "keystonectl", "lint", str(package)]
+    else:
+        cmd = ["uvx", "--from", KEYSTONECTL, "keystonectl", "lint", str(package)]
     result = subprocess.run(
-        ["uvx", "keystonectl@0.1.0", "lint", str(package)],
+        cmd,
         cwd=ROOT,
         check=False,
         capture_output=True,

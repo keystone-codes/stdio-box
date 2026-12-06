@@ -175,6 +175,44 @@ def test_identity_secret_is_not_read(tmp_path: Path) -> None:
     assert "identity_secret" not in Config.__dataclass_fields__
 
 
+def test_backend_defaults_to_remote_when_url_set(tmp_path: Path) -> None:
+    _touch(tmp_path)
+    config = load_config(
+        _environ(
+            tmp_path,
+            SECRETS_URL="http://secrets:8080",
+            SECRETS_TOKEN="sst_0123456789ab_example-token-value",
+            BOX_STORE_KEY="",
+        )
+    )
+    assert config.secrets_backend == "remote-http"
+
+
+def test_backend_defaults_to_local_without_url(tmp_path: Path) -> None:
+    _touch(tmp_path)
+    config = load_config(_environ(tmp_path))
+    assert config.secrets_backend == "local-sqlite"
+
+
+def test_explicit_local_with_url_is_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _touch(tmp_path)
+    with pytest.raises(SystemExit) as exc:
+        load_config(
+            _environ(
+                tmp_path,
+                SECRETS_BACKEND="local-sqlite",
+                SECRETS_URL="http://secrets:8080",
+            )
+        )
+    assert exc.value.code == 2
+    assert (
+        "config error: SECRETS_URL is set but SECRETS_BACKEND is local-sqlite"
+        in capsys.readouterr().err
+    )
+
+
 def test_secrets_backend_defaults_and_remote_requirements(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
