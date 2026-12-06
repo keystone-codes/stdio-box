@@ -1,10 +1,10 @@
 schema_version: 1
 kind: service
 name: yandex-wiki
-version: 1.1.4
+version: 2.0.0
 publisher: keystone-codes
 summary: "Yandex Wiki tools (ya-wiki-mcp 0.3.1) behind Keystone; each person, service or role uses its own account."
-homepage: https://github.com/keystone-codes/stdio-box/tree/yandex-wiki/v1.1.4/packages/yandex-wiki
+homepage: https://github.com/keystone-codes/stdio-box/tree/yandex-wiki/v2.0.0/packages/yandex-wiki
 compat:
   keystone_mcp: ">=0.5.0,<2.0"
   contracts: [upstream-registry/1, identity-assertion/1]
@@ -80,7 +80,9 @@ mcp:
     - creds_sync
 identity:
   signed_assertion: required
-  secret_env: BOX_IDENTITY_SECRET
+  alg: ES256
+  jwks_url_env: BOX_IDENTITY_JWKS_URL
+  issuer_env: BOX_IDENTITY_ISSUER
   audience_env: BOX_IDENTITY_AUDIENCE
 containers:
   mcp:
@@ -106,7 +108,15 @@ containers:
       path: /healthz
       interval: 10s
       start_period: 300s
-needs: []
+needs:
+  - kind: secrets
+    version: 1
+    optional: true
+    namespace: stdio-box/yandex-wiki
+    containers: [mcp]
+    bind_env:
+      url: SECRETS_URL
+      token: SECRETS_TOKEN
 requires: []
 public_paths:
   - /creds/

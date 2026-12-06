@@ -89,7 +89,10 @@ def load_config(environ: Mapping[str, str]) -> Config:
     config, errors = _parse(environ)
     if errors:
         for name in errors:
-            print(f"config error: {name} is required", file=sys.stderr)
+            if name.startswith("!"):
+                print(f"config error: {name[1:]}", file=sys.stderr)
+            else:
+                print(f"config error: {name} is required", file=sys.stderr)
         raise SystemExit(2)
     assert config is not None
     return config
@@ -248,6 +251,8 @@ def _parse_secrets_storage(
         if explicit not in ("local-sqlite", "remote-http"):
             errors.append("SECRETS_BACKEND")
         backend = explicit if explicit in ("local-sqlite", "remote-http") else "local-sqlite"
+        if backend == "local-sqlite" and url_raw:
+            errors.append("!SECRETS_URL is set but SECRETS_BACKEND is local-sqlite")
     elif url_raw:
         backend = "remote-http"
     else:

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `SECRETS_BACKEND` (`local-sqlite` or `remote-http`), `SECRETS_URL`, and `SECRETS_TOKEN` to use a shared secrets service (`remote-http`). If `SECRETS_BACKEND` is unset and `SECRETS_URL` is set, the backend defaults to `remote-http`.
+- `SECRETS_BACKEND` (`local-sqlite` or `remote-http`), `SECRETS_URL`, and `SECRETS_TOKEN` to use a shared secrets service (`remote-http`). If `SECRETS_BACKEND` is unset and `SECRETS_URL` is set, the backend defaults to `remote-http`. `SECRETS_BACKEND=local-sqlite` with `SECRETS_URL` set is rejected.
 - Tool refusals `secrets_unavailable` and `secrets_denied` when the credentials service is unreachable or rejects the box token or identity.
 - `/healthz` field `store: unreachable` (HTTP 200, `status: degraded`) when the secrets service is down in `remote-http` mode.
 
@@ -16,6 +16,10 @@
 - `credsctl store rekey` is removed. Change the key with `keystone-secrets rekey`.
 - `credsctl audit --secrets` lists the secret-store journal.
 - The one-time secret form is the page from `keystone-secrets` (Russian or English). An account that is waiting for secrets exists only while its link is live. `creds_bind` to that account is refused. `creds_sync` reports bindings to it as `after_form` and writes them when the form is saved.
+
+### Packages
+
+- `atlassian`, `notion`, `tavily`, `yandex-tracker`, and `yandex-wiki` `2.0.0`: ES256 identity via gateway JWKS, optional shared secrets store (`needs: secrets`, `optional: true`). Accounts from `1.1.x` are not moved; enter them again after upgrade. Requires `keystonectl` `0.3.0`.
 
 ## [0.3.3] - 2026-11-11
 
