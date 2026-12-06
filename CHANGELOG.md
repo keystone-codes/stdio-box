@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Box image: apt upgrades for `libpam`, `libzstd1`, and `zlib1g`; npm `12.2.3` (Trivy gate).
+- Box image: apt upgrades for `libpam`, `libzstd1`, and `zlib1g`; npm `12.2.3` with patched `undici` and `tar` (Trivy gate).
 
 ### Added
 

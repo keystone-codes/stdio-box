@@ -34,7 +34,14 @@ RUN npm install -g npm@12.2.3 \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
     && tar -xzf undici-6.29.1.tgz -C /tmp \
     && mv /tmp/package /usr/local/lib/node_modules/npm/node_modules/undici \
-    && rm -f /tmp/undici-6.29.1.tgz
+    && rm -f /tmp/undici-6.29.1.tgz \
+    && npm pack tar@8.0.2 \
+    && for dir in $(find /usr/local/lib/node_modules/npm -path '*/node_modules/tar/package.json' -printf '%h\n'); do \
+         rm -rf "$dir" \
+         && mkdir -p "$dir" \
+         && tar -xzf /tmp/tar-8.0.2.tgz --strip-components=1 -C "$dir"; \
+       done \
+    && rm -f /tmp/tar-8.0.2.tgz
 
 # python:3.12-slim-bookworm
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
