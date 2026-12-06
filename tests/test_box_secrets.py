@@ -1,10 +1,11 @@
-"""BoxSecrets on the local-sqlite backend."""
+"""BoxSecrets on local-sqlite and remote-http backends."""
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 from tests.support.routing import ECHO_DIR, STORE_KEY, person
+from tests.support.secrets_service import SecretsService, open_secrets_service
 
 from stdio_box.provider import load_provider
 from stdio_box.secrets import (
@@ -22,6 +23,20 @@ from stdio_box.store.errors import (
 PUBLIC = {"ECHO_URL": "https://echo.invalid"}
 TOKEN = "token-value-aaaa"
 
+_backend = pytest.mark.parametrize("backend", ["local-sqlite", "remote-http"])
+
+
+@pytest.fixture
+async def remote_service(tmp_path: Path, backend: str) -> SecretsService | None:
+    if backend != "remote-http":
+        yield None
+        return
+    service = await open_secrets_service(tmp_path / "remote-svc")
+    try:
+        yield service
+    finally:
+        await service.close()
+
 
 class _Clock:
     def __init__(self) -> None:
@@ -31,12 +46,34 @@ class _Clock:
         return self.now
 
 
-async def _open(tmp_path: Path, key: str = STORE_KEY, clock: _Clock | None = None) -> BoxSecrets:
+async def _open(
+    tmp_path: Path,
+    backend: str,
+    remote_service: SecretsService | None,
+    *,
+    key: str = STORE_KEY,
+    clock: _Clock | None = None,
+) -> BoxSecrets:
+    provider = load_provider(ECHO_DIR)
+    data_dir = tmp_path / "data"
+    tick = None if clock is None else clock
+    if backend == "local-sqlite":
+        return await BoxSecrets.open(
+            provider=provider,
+            data_dir=data_dir,
+            store_key=key,
+            secrets_backend=backend,
+            clock=tick,
+        )
+    assert remote_service is not None
     return await BoxSecrets.open(
-        provider=load_provider(ECHO_DIR),
-        data_dir=tmp_path / "data",
-        store_key=key,
-        clock=None if clock is None else clock,
+        provider=provider,
+        data_dir=data_dir,
+        secrets_backend=backend,
+        secrets_url="http://secrets.test",
+        secrets_token=remote_service.token,
+        transport=remote_service.transport,
+        clock=tick,
     )
 
 
@@ -54,8 +91,11 @@ async def test_profile_ref_mapping() -> None:
         profile_ref("atlassian", "atlassian/")
 
 
-async def test_put_profile_roundtrip(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_put_profile_roundtrip(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     created = await secrets.put_profile(
         "echo/main",
         variant="token",
@@ -99,8 +139,11 @@ async def test_put_profile_roundtrip(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_set_profile_meta_keeps_version(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_set_profile_meta_keeps_version(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     created = await secrets.put_profile(
         "echo/main",
         variant="token",
@@ -124,10 +167,13 @@ async def test_set_profile_meta_keeps_version(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_use_profile_purpose_and_person(tmp_path: Path) -> None:
+@_backend
+async def test_use_profile_purpose_and_person(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
     from keystone_secrets.protocol import AuditFilter
 
-    secrets = await _open(tmp_path)
+    secrets = await _open(tmp_path, backend, remote_service)
     profile = await secrets.put_profile(
         "echo/main",
         variant="token",
@@ -139,10 +185,23 @@ async def test_use_profile_purpose_and_person(tmp_path: Path) -> None:
         identity=None,
     )
     identity = person("ann@example.com")
-    values = await secrets.use_profile(profile, BoxPurpose.LAUNCH, identity)
+    if backend == "remote-http":
+        from tests.support.facade import make_token
+
+        values = await secrets.use_profile(
+            profile,
+            BoxPurpose.LAUNCH,
+            identity,
+            assertion=make_token(tool="who", jti="use-person"),
+        )
+    else:
+        values = await secrets.use_profile(profile, BoxPurpose.LAUNCH, identity)
     assert values == {"ECHO_TOKEN": TOKEN}
     plain = await secrets.use_profile(profile, BoxPurpose.LAUNCH, None)
     assert plain == {"ECHO_TOKEN": TOKEN}
+    if backend == "remote-http":
+        await secrets.close()
+        return
     events = await secrets.audit(AuditFilter(event="use"))
     assert len(events) == 2
     assert events[0].purpose == "box.launch"
@@ -164,8 +223,11 @@ def test_use_only_in_one_place() -> None:
     assert hits == ["secrets.py"]
 
 
-async def test_no_secrets_variant(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_no_secrets_variant(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     profile = await secrets.put_profile(
         "echo/open",
         variant="token",
@@ -182,10 +244,13 @@ async def test_no_secrets_variant(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_bind_semantics_match_old_store(tmp_path: Path) -> None:
+@_backend
+async def test_bind_semantics_match_old_store(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
     from keystone_secrets.protocol import AuditFilter
 
-    secrets = await _open(tmp_path)
+    secrets = await _open(tmp_path, backend, remote_service)
     profile_id = "echo/main"
     await secrets.put_profile(
         profile_id,
@@ -212,6 +277,10 @@ async def test_bind_semantics_match_old_store(tmp_path: Path) -> None:
     with pytest.raises(BindingExists):
         await secrets.bind("role:d", profile_id)
 
+    if backend == "remote-http":
+        await secrets.close()
+        return
+
     before = await secrets.audit(AuditFilter(event="bind"))
     await secrets.bind("role:f", profile_id, position=2)
     after = await secrets.audit(AuditFilter(event="bind"))
@@ -229,8 +298,11 @@ async def test_bind_semantics_match_old_store(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_lookup_order_and_not_used(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_lookup_order_and_not_used(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     user_id = "echo/user"
     role_id = "echo/role"
     other_id = "echo/other"
@@ -269,8 +341,11 @@ async def test_lookup_order_and_not_used(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_delete_bound_profile_refused(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_delete_bound_profile_refused(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     profile_id = "echo/main"
     await secrets.put_profile(
         profile_id,
@@ -297,8 +372,11 @@ async def test_delete_bound_profile_refused(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_check_state(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_check_state(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     profile = await secrets.put_profile(
         "echo/main",
         variant="token",
@@ -329,8 +407,13 @@ async def test_check_state(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_key_mismatch(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_key_mismatch(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    if backend == "remote-http":
+        pytest.skip("remote-http does not use BOX_STORE_KEY on the box")
+    secrets = await _open(tmp_path, backend, remote_service)
     profile = await secrets.put_profile(
         "echo/main",
         variant="token",
@@ -342,7 +425,7 @@ async def test_key_mismatch(tmp_path: Path) -> None:
         identity=None,
     )
     await secrets.close()
-    reopened = await _open(tmp_path, key="m" * 32)
+    reopened = await _open(tmp_path, backend, remote_service, key="m" * 32)
     assert reopened.key_state == "key_mismatch"
     found = await reopened.get_profile(profile.id)
     assert found is not None
@@ -352,8 +435,11 @@ async def test_key_mismatch(tmp_path: Path) -> None:
     await reopened.close()
 
 
-async def test_revision_bumps_on_writes_only(tmp_path: Path) -> None:
-    secrets = await _open(tmp_path)
+@_backend
+async def test_revision_bumps_on_writes_only(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    secrets = await _open(tmp_path, backend, remote_service)
     assert secrets.db is not None
     assert secrets.db.revision() == 0
     await secrets.put_profile(
@@ -391,11 +477,16 @@ async def test_revision_bumps_on_writes_only(tmp_path: Path) -> None:
     await secrets.close()
 
 
-async def test_purge_both_journals(tmp_path: Path) -> None:
+@_backend
+async def test_purge_both_journals(
+    tmp_path: Path, backend: str, remote_service: SecretsService | None
+) -> None:
+    if backend == "remote-http":
+        pytest.skip("remote-http keeps the service audit on the server")
     from keystone_secrets.protocol import AuditFilter
 
     clock = _Clock()
-    secrets = await _open(tmp_path, clock=clock)
+    secrets = await _open(tmp_path, backend, remote_service, clock=clock)
     assert secrets.db is not None
     await secrets.put_profile(
         "echo/main",

@@ -48,7 +48,7 @@ Checks on `/mcp`, in order:
 
 The JWKS URL has to be that gateway. The request's `Host` must be `KEYSTONE_MCP_BASE_URL` or a name in `KEYSTONE_MCP_ALLOWED_HOSTS`, or the gateway answers `421` and no call succeeds. The gateway needs `KEYSTONE_MCP_IDENTITY_SIGNING_KEY`, and this box's registry entry needs `auth.identity_alg: ES256` instead of `auth.identity_secret_env` (`keystone-mcp` `docs/connecting-services.md`, section ES256).
 
-A failed tool call is `isError: true` with one text block of JSON: `code`, `message`, and `hint`. `code` is one of `identity_rejected`, `no_credentials_profile`, `tool_not_in_profile`, `profile_needs_reentry`, `instance_unavailable`, `instance_failed`, `instances_exhausted`, `instance_busy`, `upstream_timeout`, `not_available`, `invalid_argument`, `unknown_provider`, `profile_exists`, `profile_not_found`, `profile_in_use`, `binding_exists`, `binding_not_found`, `secret_field_in_chat`, `secret_reentry_required`, `missing_fields`, `form_unavailable`, `check_failed`, `snapshot_invalid`. There is no `credentials_ambiguous` code: when several bindings match, the first in order is the one that applies.
+A failed tool call is `isError: true` with one text block of JSON: `code`, `message`, and `hint`. `code` is one of `identity_rejected`, `no_credentials_profile`, `tool_not_in_profile`, `profile_needs_reentry`, `instance_unavailable`, `instance_failed`, `instances_exhausted`, `instance_busy`, `upstream_timeout`, `not_available`, `invalid_argument`, `unknown_provider`, `profile_exists`, `profile_not_found`, `profile_in_use`, `binding_exists`, `binding_not_found`, `secret_field_in_chat`, `secret_reentry_required`, `missing_fields`, `form_unavailable`, `check_failed`, `snapshot_invalid`, `secrets_unavailable`, `secrets_denied`. There is no `credentials_ambiguous` code: when several bindings match, the first in order is the one that applies.
 
 `tools.snapshot.json` is the provider server's `tools/list`, stored as-is:
 
@@ -433,6 +433,27 @@ Children share the container network. Third-party code can open connections to o
 ## Storage
 
 The data directory holds two SQLite files, both mode `0600`, both using WAL.
+
+## Where the accounts are stored
+
+Accounts can live on the box volume or in a shared secrets service for the contour. The choice is made at install time through environment variables (see the table below). Tool code, forms, and process start are the same in both modes; only the store opened by `stdio_box/secrets.py` changes.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `SECRETS_BACKEND` | `local-sqlite`, or `remote-http` when `SECRETS_BACKEND` is unset and `SECRETS_URL` is set | `local-sqlite` or `remote-http` |
+| `SECRETS_URL` | — | Required for `remote-http`: `http://` or `https://` with a host, no `/v1` suffix. With Keystone: `http://<backend>:<port>/api/secrets` |
+| `SECRETS_TOKEN` | — | Required for `remote-http`: value starting with `sst_` (not a file path) |
+| `BOX_STORE_KEY` | — | Required only for `local-sqlite`; not read in `remote-http` |
+
+**`local-sqlite`:** `secrets.sqlite3` on the data volume, encrypted with `BOX_STORE_KEY`.
+
+**`remote-http`:** contour secrets service (`keystone-secrets serve` or Keystone). `BOX_STORE_KEY` is not used. The volume keeps `box.sqlite3` (call audit, snapshots, status, checks, desired sets, form-link index).
+
+Issue a service token from the secrets owner (`keystone-secrets tokens issue --name <registry entry> --ns stdio-box/<provider> --grant use,read-meta,bind,write`, or `keystone-cli secrets tokens issue …` on Keystone). Strict mode is default. `--name` must equal `BOX_IDENTITY_AUDIENCE`, or calls with a person get `secrets_denied`.
+
+The box forwards the verified ES256 `X-Keystone-Identity` assertion to the service on reads and writes that carry a person. Restarts by the box, form saves, and `credsctl` run without a person. The service audit records `person_verified` on tool `use`.
+
+Changing mode does not move accounts (enter them again). `/healthz` stays HTTP 200 with `status: degraded` and `store: unreachable` when the service cannot be reached. Service audit and `rekey` are on the service host; `credsctl audit --secrets` does not read a remote journal.
 
 `box.sqlite3` is this process's own database. It holds the call audit, tool snapshots, the status row, credential-check results, and desired-set versions. The `sub` column of the call audit is stored as text. A random `local_key` in `meta` is the HMAC key for `sub_hash` in the log line and for `sync_code`. That key is not derived from `BOX_STORE_KEY`.
 

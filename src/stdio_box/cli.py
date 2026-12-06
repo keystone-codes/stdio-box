@@ -195,7 +195,9 @@ def _wire(
         secrets=secrets,
         manager=manager,
         links=secrets.links,
-        csrf_key=form_csrf_key(config.store_key),
+        csrf_key=form_csrf_key(
+            None if config.secrets_backend == "remote-http" else config.store_key
+        ),
     )
     creds = CredsDeps(config, secrets, manager, catalog, forms)
     return forwarder, _whoami, manager.run, creds, forms
@@ -213,6 +215,9 @@ async def _open_secrets(config: Config, provider: Provider) -> BoxSecrets:
         provider=provider,
         data_dir=Path(config.data_dir),
         store_key=config.store_key,
+        secrets_backend=config.secrets_backend,
+        secrets_url=config.secrets_url,
+        secrets_token=config.secrets_token,
         clock=_clock,
     )
     links = await SqliteFormLinks.open(Path(config.data_dir) / "box.sqlite3", clock=_clock)

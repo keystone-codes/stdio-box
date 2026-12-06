@@ -64,6 +64,8 @@ from stdio_box.refusals import (
     UNKNOWN_PROVIDER,
     UPSTREAM_TIMEOUT,
     Refusal,
+    secrets_denied_refusal,
+    secrets_unavailable_refusal,
 )
 from stdio_box.resolver import Resolution, no_credentials_refusal, reentry_refusal, resolve
 from stdio_box.runtime import get_install, get_isolation
@@ -72,6 +74,8 @@ from stdio_box.secrets import (
     BoxPurpose,
     BoxSecrets,
     Profile,
+    SecretsServiceDenied,
+    SecretsServiceUnavailable,
     normalize_subject,
 )
 from stdio_box.snapshot import build_snapshot, listed_tools, render_snapshot, snapshot_sha256
@@ -114,6 +118,14 @@ _CODE_CHARS = 20
 _SYNC_CHANGES = {"created", "updated", "secrets_requested", "deleted"}
 
 _Handler = Callable[..., Awaitable[types.CallToolResult]]
+
+
+def _secrets_service_refusal(exc: BaseException) -> Refusal | None:
+    if isinstance(exc, SecretsServiceUnavailable):
+        return secrets_unavailable_refusal()
+    if isinstance(exc, SecretsServiceDenied):
+        return secrets_denied_refusal(exc.code)
+    return None
 
 
 @dataclass(frozen=True)
@@ -765,29 +777,34 @@ async def _rotate(
         stored_secrets = await deps.secrets.use_profile(
             profile, BoxPurpose.ROTATE, identity, assertion=assertion
         )
+        values = {**public, **stored_secrets}
+        result = await run_checks(
+            provider, variant, values, instances=deps.manager, config=_url_policy(deps.config)
+        )
+        if result.ok is False:
+            return await _fail(
+                deps, identity, "creds_profile_rotate", profile.id, _check_failed(result.detail)
+            )
+        shown = await deps.secrets.put_profile(
+            profile.id,
+            variant=profile.variant,
+            public_fields=public,
+            secrets=stored_secrets,
+            description=profile.description,
+            managed_by=profile.managed_by,
+            by=identity.sub,
+            identity=identity,
+            assertion=assertion,
+        )
+    except (SecretsServiceUnavailable, SecretsServiceDenied) as exc:
+        refusal = _secrets_service_refusal(exc)
+        if refusal is not None:
+            return await _fail(deps, identity, "creds_profile_rotate", profile.id, refusal)
+        raise
     except SecretUnreadable:
         return await _fail(
             deps, identity, "creds_profile_rotate", profile.id, reentry_refusal(profile)
         )
-    values = {**public, **stored_secrets}
-    result = await run_checks(
-        provider, variant, values, instances=deps.manager, config=_url_policy(deps.config)
-    )
-    if result.ok is False:
-        return await _fail(
-            deps, identity, "creds_profile_rotate", profile.id, _check_failed(result.detail)
-        )
-    shown = await deps.secrets.put_profile(
-        profile.id,
-        variant=profile.variant,
-        public_fields=public,
-        secrets=stored_secrets,
-        description=profile.description,
-        managed_by=profile.managed_by,
-        by=identity.sub,
-        identity=identity,
-        assertion=assertion,
-    )
     await deps.secrets.set_check(profile.id, result.ok, result.identity, datetime.now(timezone.utc))
     deps.manager.reset_failed(profile.id)
     await deps.manager.restart_profile(profile.id)
@@ -823,6 +840,11 @@ async def _delete(
         )
     try:
         await deps.secrets.delete_profile(profile_id, identity=identity, assertion=assertion)
+    except (SecretsServiceUnavailable, SecretsServiceDenied) as exc:
+        refusal = _secrets_service_refusal(exc)
+        if refusal is not None:
+            return await _fail(deps, identity, "creds_profile_delete", profile_id, refusal)
+        raise
     except ProfileNotFound:
         return await _fail(
             deps, identity, "creds_profile_delete", profile_id, _missing_profile(profile_id)
@@ -928,6 +950,11 @@ async def _bind(
             identity=identity,
             assertion=assertion,
         )
+    except (SecretsServiceUnavailable, SecretsServiceDenied) as exc:
+        refusal = _secrets_service_refusal(exc)
+        if refusal is not None:
+            return await _fail(deps, identity, "creds_bind", profile_id, refusal, subject=subject)
+        raise
     except ProfileNotFound:
         return await _fail(
             deps,
@@ -1067,6 +1094,11 @@ async def _check(
         secrets = await deps.secrets.use_profile(
             profile, BoxPurpose.CHECK, identity, assertion=assertion
         )
+    except (SecretsServiceUnavailable, SecretsServiceDenied) as exc:
+        refusal = _secrets_service_refusal(exc)
+        if refusal is not None:
+            return refusal.as_result()
+        raise
     except SecretUnreadable:
         return reentry_refusal(profile).as_result()
     values = {**profile.public_fields, **secrets}
@@ -1155,6 +1187,11 @@ async def _snapshot_tools(
         secrets = await deps.secrets.use_profile(
             profile, BoxPurpose.SNAPSHOT, identity, assertion=assertion
         )
+    except (SecretsServiceUnavailable, SecretsServiceDenied) as exc:
+        refusal = _secrets_service_refusal(exc)
+        if refusal is not None:
+            return await _snapshot_audit(deps, identity, tool, resolution, refusal=refusal)
+        raise
     except SecretUnreadable:
         return await _snapshot_audit(
             deps, identity, tool, resolution, refusal=reentry_refusal(profile)

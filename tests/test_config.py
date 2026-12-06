@@ -175,6 +175,39 @@ def test_identity_secret_is_not_read(tmp_path: Path) -> None:
     assert "identity_secret" not in Config.__dataclass_fields__
 
 
+def test_secrets_backend_defaults_and_remote_requirements(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _touch(tmp_path)
+    local = load_config(_environ(tmp_path))
+    assert local.secrets_backend == "local-sqlite"
+    assert local.store_key == "k" * 32
+
+    remote_default = load_config(
+        _environ(
+            tmp_path,
+            SECRETS_URL="http://secrets:8080/api/secrets",
+            SECRETS_TOKEN="sst_0123456789ab_example-token-value",
+            BOX_STORE_KEY="",
+        )
+    )
+    assert remote_default.secrets_backend == "remote-http"
+    assert remote_default.store_key is None
+
+    with pytest.raises(SystemExit) as exc:
+        load_config(
+            _environ(
+                tmp_path,
+                SECRETS_BACKEND="remote-http",
+                SECRETS_URL="http://secrets/api",
+            )
+        )
+    assert exc.value.code == 2
+    text = capsys.readouterr().err
+    assert "config error: SECRETS_TOKEN is required" in text
+    assert "sst_" not in text
+
+
 def test_serve_exits_on_config_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -21,6 +21,8 @@ def store_health(store: object | None, *, schema_newer: bool = False) -> tuple[i
         return 503, "unavailable", "schema_newer"
     if store is None:
         return 503, "unavailable", "unavailable"
+    if getattr(store, "store_state", "ok") == "unreachable":
+        return 200, "degraded", "unreachable"
     if getattr(store, "key_state", "ok") == "key_mismatch":
         return 200, "degraded", "key_mismatch"
     return 200, "ok", "ok"

@@ -29,10 +29,18 @@ from stdio_box.refusals import (
     INSTANCES_EXHAUSTED,
     UPSTREAM_TIMEOUT,
     Refusal,
+    secrets_denied_refusal,
+    secrets_unavailable_refusal,
 )
 from stdio_box.resolver import reentry_refusal, retry_after_seconds
 from stdio_box.runtime import get_install, get_isolation, note_child_isolation
-from stdio_box.secrets import BoxPurpose, BoxSecrets, Profile
+from stdio_box.secrets import (
+    BoxPurpose,
+    BoxSecrets,
+    Profile,
+    SecretsServiceDenied,
+    SecretsServiceUnavailable,
+)
 from stdio_box.spawner import ChildHandle, SpawnerError
 from stdio_box.stderr import StderrPump, stderr_suppressed_total
 from stdio_box.store.errors import ProfileNotFound, SecretUnreadable
@@ -429,6 +437,10 @@ class InstanceManager:
             secrets = await self._secrets.use_profile(
                 profile, BoxPurpose.LAUNCH, identity, assertion=assertion
             )
+        except SecretsServiceUnavailable:
+            raise InstanceError(secrets_unavailable_refusal()) from None
+        except SecretsServiceDenied as exc:
+            raise InstanceError(secrets_denied_refusal(exc.code)) from None
         except (SecretUnreadable, ProfileNotFound) as exc:
             raise InstanceError(reentry_refusal(profile)) from exc
         slot = await self._take_slot(profile.id)
