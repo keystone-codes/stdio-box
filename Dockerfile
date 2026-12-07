@@ -25,9 +25,8 @@ FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8
 
 # The bundled npm (10.9.9) carries vulnerable copies of pacote, sigstore,
 # picomatch, brace-expansion, and ip-address. Pin a newer npm release that
-# updates its own dependency tree. npm 12.2.x breaks provider installs (reify exit 1).
-# The tar vendor swap loop below broke npm's own install path; keep undici patch only.
-RUN npm install -g npm@11.6.4 \
+# Keep npm 12.2.x for Trivy; bulk tar swap broke provider installs — undici patch only.
+RUN npm install -g npm@12.2.3 \
     && cd /tmp \
     && npm pack undici@6.29.1 \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
