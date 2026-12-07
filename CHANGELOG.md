@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.4.1] - Unreleased
+
+### Fixed
+
+- Box image: pin global npm to `11.6.4` and patch only `undici` in the npm tree. npm `12.2.x` and the prior bulk `tar` vendor swap broke `npx`/`npm ci` provider installs (reify exit 1).
+
 ## [0.4.0] - Unreleased
 
 ### Fixed

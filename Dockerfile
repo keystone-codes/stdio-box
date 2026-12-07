@@ -25,23 +25,15 @@ FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8
 
 # The bundled npm (10.9.9) carries vulnerable copies of pacote, sigstore,
 # picomatch, brace-expansion, and ip-address. Pin a newer npm release that
-# updates its own dependency tree to fixed versions. 12.2.1 still vendors a
-# vulnerable undici (CVE-2026-109383/109869/87018, fixed in 6.29.1); swap in
-# the patched release until an npm release bundles it.
-RUN npm install -g npm@12.2.3 \
+# updates its own dependency tree. npm 12.2.x breaks provider installs (reify exit 1).
+# The tar vendor swap loop below broke npm's own install path; keep undici patch only.
+RUN npm install -g npm@11.6.4 \
     && cd /tmp \
     && npm pack undici@6.29.1 \
     && rm -rf /usr/local/lib/node_modules/npm/node_modules/undici \
     && tar -xzf undici-6.29.1.tgz -C /tmp \
     && mv /tmp/package /usr/local/lib/node_modules/npm/node_modules/undici \
-    && rm -f /tmp/undici-6.29.1.tgz \
-    && npm pack tar@8.0.2 \
-    && for dir in $(find /usr/local/lib/node_modules/npm -path '*/node_modules/tar/package.json' -printf '%h\n'); do \
-         rm -rf "$dir" \
-         && mkdir -p "$dir" \
-         && tar -xzf /tmp/tar-8.0.2.tgz --strip-components=1 -C "$dir"; \
-       done \
-    && rm -f /tmp/tar-8.0.2.tgz
+    && rm -f /tmp/undici-6.29.1.tgz
 
 # python:3.12-slim-bookworm
 FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
