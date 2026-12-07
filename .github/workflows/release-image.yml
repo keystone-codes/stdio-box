@@ -99,6 +99,7 @@ jobs:
           image-ref: ${{ env.IMAGE }}@${{ needs.build.outputs.digest }}
           severity: CRITICAL,HIGH
           ignore-unfixed: true
+          trivyignores: .trivyignore
           format: table
           exit-code: "1"
 

@@ -23,9 +23,7 @@ FROM ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef302
 # node:22-bookworm-slim
 FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node
 
-# The bundled npm (10.9.9) carries vulnerable copies of pacote, sigstore,
-# picomatch, brace-expansion, and ip-address. Pin a newer npm release that
-# Keep npm 12.2.x for Trivy; bulk tar swap broke provider installs — undici patch only.
+# Pin npm 12.2.x (undici patch only). Bulk tar swap in the npm tree breaks npx installs.
 RUN npm install -g npm@12.2.3 \
     && cd /tmp \
     && npm pack undici@6.29.1 \
