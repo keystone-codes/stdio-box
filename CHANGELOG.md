@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.4.1] - Unreleased
+
+### Fixed
+
+- Box image: remove the bulk `tar` vendor swap in the npm tree (it broke `npx`/`npm ci` provider installs). Keep npm `12.2.3` with the `undici` patch only.
+
+### Security
+
+- Image scan: temporary `.trivyignore` entries for bundled `node-tar` inside global npm until upstream npm ships a fixed dependency tree (bulk `tar` swap is not compatible with provider installs).
+
 ## [0.4.0] - Unreleased
 
 ### Fixed

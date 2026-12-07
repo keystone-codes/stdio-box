@@ -86,7 +86,7 @@ identity:
   audience_env: BOX_IDENTITY_AUDIENCE
 containers:
   mcp:
-    image: "ghcr.io/keystone-codes/stdio-box:0.4.0@sha256:881dda4d683ccf37455501c5966ee70dc5d76620289a926bda71c415b3ea57f0"
+    image: "ghcr.io/keystone-codes/stdio-box:0.4.1@sha256:6d771a223e2d5c1494d2a3f3c9e30b8c3e03ca2741134e7ac24ff57677de9d36"
     port: 8081
     env:
       - name: BOX_PROVIDER

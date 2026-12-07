@@ -1,0 +1,83 @@
+# Vulnerabilities accepted for a limited time. One ID per line, with a
+# comment above it: why it is accepted, who decided, and the date to review.
+#
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140229
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140230
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140231
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140234
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140235
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140236
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140238
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140239
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140240
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140241
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140242
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140244
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140245
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140246
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140247
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140248
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140249
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140250
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140251
+# Global npm 12.2.3 bundles older node-tar copies; vendor-swapping every tar
+# in the tree breaks npx provider installs. Review when npm ships a fixed tree.
+# reviewed by release owner; review by 2027-06-07
+CVE-2026-140252
