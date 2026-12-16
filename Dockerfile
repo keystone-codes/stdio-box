@@ -18,7 +18,7 @@ RUN apt-get update \
 RUN uv sync --frozen --no-dev --no-editable
 
 # ghcr.io/astral-sh/uv:0.13.1 — distroless image, binary at /uv
-FROM ghcr.io/astral-sh/uv:0.13.1@sha256:4a1f3666816dafadd20ceb71eac9a7d56d7ef30279f7d64048519ab901ada336 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.16@sha256:492bbd8e3e2c99944a4c1d7b27710e89394d969552b744997797029223094c09 AS uv
 
 # node:22-bookworm-slim
 FROM node:22-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node
